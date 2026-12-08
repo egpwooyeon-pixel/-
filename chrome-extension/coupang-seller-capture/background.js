@@ -1321,7 +1321,7 @@ async function startImageCollect(tabId, siteLabel, categories) {
       idx++;
       const extMatch = url.match(IMAGE_EXT_RE);
       const ext = extMatch ? extMatch[1].toLowerCase() : "jpg";
-      const filename = `사이트이미지/${siteFolder}/${catFolder}/${String(idx).padStart(3, "0")}.${ext}`;
+      const filename = `사이트이미지/${siteFolder}/${catFolder}/${catFolder}_${String(idx).padStart(3, "0")}.${ext}`;
 
       try {
         await chrome.downloads.download({ url, filename, saveAs: false });
