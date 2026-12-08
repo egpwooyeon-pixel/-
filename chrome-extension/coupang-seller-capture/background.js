@@ -1479,6 +1479,173 @@ async function startSiteCapture(siteLabel, categories) {
   return { ok: true };
 }
 
+// ---------- 사이트 메타정보 가져오기 ----------
+// "카테고리 찾기" 결과를 그대로 써서, 각 카테고리 페이지의 <head> 안 정보(메타태그 전체, Open
+// Graph, Twitter Card, canonical/favicon 등 링크 태그, 구조화 데이터 JSON-LD, 제목/언어/문자셋)를
+// 모아 사람이 읽기 쉬운 텍스트 파일로 저장한다. 이미지 다운로드와 마찬가지로 탭을 새로 열거나
+// 화면을 조작하지 않고, 원본 탭 안에서 fetch 로 그 페이지의 HTML만 받아와 읽는다 — 그래서
+// 자바스크립트가 나중에 끼워 넣는 메타태그(JS 삽입형)는 못 읽을 수 있다는 한계가 있다.
+let metaCollectRunning = false;
+const META_COLLECT_MAX_CATEGORIES = 40;
+
+async function getMetaCollectStatus() {
+  const { metaCollectStatus } = await chrome.storage.local.get("metaCollectStatus");
+  return metaCollectStatus || { running: false, catTotal: 0, catDone: 0, failed: 0, currentCategory: "", error: "" };
+}
+
+async function setMetaCollectStatus(patch) {
+  const current = await getMetaCollectStatus();
+  await chrome.storage.local.set({ metaCollectStatus: { ...current, ...patch } });
+}
+
+async function fetchPageMeta(tabId, pageUrl) {
+  try {
+    const injected = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: (url) => {
+        return fetch(url)
+          .then((r) => (r.ok ? r.text() : ""))
+          .then((html) => {
+            if (!html) return null;
+            const doc = new DOMParser().parseFromString(html, "text/html");
+            const metas = [...doc.querySelectorAll("meta")].map((m) => {
+              const obj = {};
+              for (const attr of m.attributes) obj[attr.name] = attr.value;
+              return obj;
+            });
+            const linkRels = ["canonical", "alternate", "icon", "shortcut icon", "apple-touch-icon", "manifest"];
+            const links = [...doc.querySelectorAll("link[rel]")]
+              .map((l) => ({
+                rel: (l.getAttribute("rel") || "").toLowerCase(),
+                href: l.getAttribute("href") || "",
+                type: l.getAttribute("type") || "",
+                hreflang: l.getAttribute("hreflang") || "",
+              }))
+              .filter((l) => linkRels.includes(l.rel));
+            const jsonLd = [...doc.querySelectorAll('script[type="application/ld+json"]')]
+              .map((s) => (s.textContent || "").trim())
+              .filter(Boolean);
+            const charsetMeta = doc.querySelector("meta[charset]");
+            return {
+              url,
+              title: (doc.querySelector("title") || {}).textContent || "",
+              lang: doc.documentElement.getAttribute("lang") || "",
+              charset: charsetMeta ? charsetMeta.getAttribute("charset") : "",
+              metas,
+              links,
+              jsonLd,
+            };
+          })
+          .catch(() => null);
+      },
+      args: [pageUrl],
+    });
+    return (injected && injected[0] && injected[0].result) || null;
+  } catch (err) {
+    return null;
+  }
+}
+
+function formatMetaText(info, cat) {
+  const lines = [];
+  lines.push(`카테고리: ${cat.label}`);
+  lines.push(`주소: ${info.url}`);
+  lines.push(`제목(title): ${info.title || "(없음)"}`);
+  lines.push(`언어(lang): ${info.lang || "(없음)"}`);
+  lines.push(`문자셋(charset): ${info.charset || "(없음)"}`);
+  lines.push("");
+
+  const isOg = (m) => (m.property || "").toLowerCase().startsWith("og:");
+  const isTwitter = (m) => (m.name || "").toLowerCase().startsWith("twitter:");
+  const basic = info.metas.filter((m) => m.name && !isTwitter(m));
+  const og = info.metas.filter(isOg);
+  const twitter = info.metas.filter(isTwitter);
+
+  lines.push("[기본 메타태그]");
+  if (basic.length) basic.forEach((m) => lines.push(`${m.name}: ${m.content || ""}`));
+  else lines.push("(없음)");
+  lines.push("");
+
+  lines.push("[Open Graph]");
+  if (og.length) og.forEach((m) => lines.push(`${m.property}: ${m.content || ""}`));
+  else lines.push("(없음)");
+  lines.push("");
+
+  lines.push("[Twitter Card]");
+  if (twitter.length) twitter.forEach((m) => lines.push(`${m.name}: ${m.content || ""}`));
+  else lines.push("(없음)");
+  lines.push("");
+
+  lines.push("[링크 태그 (canonical / favicon / 다국어 alternate 등)]");
+  if (info.links.length) {
+    info.links.forEach((l) => lines.push(`${l.rel}: ${l.href}${l.type ? " (" + l.type + ")" : ""}${l.hreflang ? " [" + l.hreflang + "]" : ""}`));
+  } else lines.push("(없음)");
+
+  if (info.jsonLd.length) {
+    lines.push("");
+    lines.push("[구조화 데이터 (JSON-LD)]");
+    info.jsonLd.forEach((j, i) => {
+      lines.push(`--- JSON-LD #${i + 1} ---`);
+      lines.push(j);
+    });
+  }
+
+  lines.push("");
+  lines.push("[메타태그 원본 전체 (위 분류에 없는 것 포함, 모든 속성 그대로)]");
+  info.metas.forEach((m) => {
+    const attrs = Object.entries(m)
+      .map(([k, v]) => `${k}="${v}"`)
+      .join(" ");
+    lines.push(`<meta ${attrs}>`);
+  });
+
+  return lines.join("\n");
+}
+
+async function startMetaCollect(tabId, siteLabel, categories) {
+  if (metaCollectRunning) return { ok: false, reason: "already_running" };
+  const cats = (Array.isArray(categories) ? categories : []).slice(0, META_COLLECT_MAX_CATEGORIES);
+  if (cats.length === 0) return { ok: false, reason: "no_categories" };
+
+  metaCollectRunning = true;
+  await setMetaCollectStatus({
+    running: true,
+    catTotal: cats.length,
+    catDone: 0,
+    failed: 0,
+    currentCategory: "",
+    error: "",
+  });
+
+  const siteFolder = sanitizeForFilename(siteLabel) || "사이트";
+  let catDone = 0;
+  let failed = 0;
+
+  for (const cat of cats) {
+    await setMetaCollectStatus({ currentCategory: cat.label });
+    const info = await fetchPageMeta(tabId, cat.url);
+    if (info) {
+      const catFolder = sanitizeForFilename(cat.label) || `카테고리${catDone + 1}`;
+      const text = formatMetaText(info, cat);
+      const filename = `사이트메타정보/${siteFolder}/${catFolder}.txt`;
+      const dataUrl = "data:text/plain;charset=utf-8," + encodeURIComponent(text);
+      try {
+        await chrome.downloads.download({ url: dataUrl, filename, saveAs: false });
+      } catch (err) {
+        failed++;
+      }
+    } else {
+      failed++;
+    }
+    catDone++;
+    await setMetaCollectStatus({ catDone, failed });
+  }
+
+  metaCollectRunning = false;
+  await setMetaCollectStatus({ running: false, failed, currentCategory: "" });
+  return { ok: true };
+}
+
 async function startPlacePhotoDownload(reviews) {
   if (placePhotoDownloadRunning) return { ok: false, reason: "already_running" };
 
@@ -2640,6 +2807,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     getSiteCaptureStatus().then(sendResponse);
     return true;
   }
+  if (message && message.type === "START_META_COLLECT" && Array.isArray(message.categories)) {
+    startMetaCollect(message.tabId, message.siteLabel, message.categories).then(sendResponse);
+    return true;
+  }
+  if (message && message.type === "GET_META_COLLECT_STATUS") {
+    getMetaCollectStatus().then(sendResponse);
+    return true;
+  }
   if (message && message.type === "START_MAIL_AUTOSEND" && Array.isArray(message.queue)) {
     startMailAutosend(message.queue, message.countdownSeconds, message.perHour, message.sheetUrl, message.dailyLimit).then(
       sendResponse
@@ -2748,6 +2923,10 @@ chrome.commands.onCommand.addListener(async (command) => {
   const siteCaptureStatus = await getSiteCaptureStatus();
   if (siteCaptureStatus.running && !siteCaptureRunning) {
     await setSiteCaptureStatus({ running: false, error: "interrupted" });
+  }
+  const metaCollectStatus = await getMetaCollectStatus();
+  if (metaCollectStatus.running && !metaCollectRunning) {
+    await setMetaCollectStatus({ running: false, error: "interrupted" });
   }
   // Unlike the two above, an active repeat cycle isn't marked
   // "interrupted" here — its REPEAT_CYCLE_ALARM_NAME alarm survives this

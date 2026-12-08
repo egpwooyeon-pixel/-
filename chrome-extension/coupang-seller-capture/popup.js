@@ -778,6 +778,50 @@ async function renderSiteCaptureStatus() {
   }
 }
 
+async function handleMetaCollectStart() {
+  const box = document.getElementById("imageCollectList");
+  const checked = [...box.querySelectorAll("input[type=checkbox]:checked")].map(
+    (cb) => imageCollectCandidates[Number(cb.dataset.idx)]
+  );
+  if (checked.length === 0) {
+    setStatus("메타정보를 가져올 카테고리를 1개 이상 선택하세요.", "error");
+    return;
+  }
+
+  const response = await chrome.runtime.sendMessage({
+    type: "START_META_COLLECT",
+    tabId: imageCollectSite.tabId,
+    siteLabel: imageCollectSite.label,
+    categories: checked,
+  });
+  if (response && response.ok === false) {
+    if (response.reason === "already_running") setStatus("이미 메타정보 가져오기가 진행 중입니다.", "error");
+    else setStatus("메타정보 가져오기를 시작하지 못했습니다. 원본 탭이 닫혀 있지 않은지 확인해주세요.", "error");
+    return;
+  }
+  setStatus("메타정보를 가져오는 중입니다 — 팝업을 닫아도 계속됩니다.", "ok");
+  renderMetaCollectStatus();
+}
+
+async function renderMetaCollectStatus() {
+  const status = await chrome.runtime.sendMessage({ type: "GET_META_COLLECT_STATUS" });
+  const el = document.getElementById("metaCollectProgress");
+  if (!el) return;
+  if (!status || (!status.running && !status.catTotal)) {
+    el.textContent = "";
+    return;
+  }
+  if (status.running) {
+    el.innerHTML = `메타정보 가져오는 중 — 카테고리 <b>${status.catDone}</b> / ${status.catTotal}${
+      status.failed ? ` (실패 ${status.failed}개)` : ""
+    }${status.currentCategory ? ` · 지금: ${status.currentCategory}` : ""}`;
+  } else if (status.error === "interrupted") {
+    el.textContent = `크롬이 확장프로그램을 잠시 재시작해 중단됐습니다 (카테고리 ${status.catDone}/${status.catTotal}까지 처리함). 필요하면 다시 시작해주세요.`;
+  } else {
+    el.textContent = `메타정보 가져오기 완료: ${status.catDone - status.failed}개 (실패 ${status.failed}개, 카테고리 ${status.catTotal}개)`;
+  }
+}
+
 async function renderPlaceReviewStatus() {
   const status = await chrome.runtime.sendMessage({ type: "GET_PLACE_REVIEW_STATUS" });
   const el = document.getElementById("placeReviewProgress");
@@ -1270,6 +1314,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   renderGooglePhotoDownloadStatus();
   renderImageCollectStatus();
   renderSiteCaptureStatus();
+  renderMetaCollectStatus();
 
   if (batchStatus && batchStatus.running) {
     // The stored state says a batch is running; ping the background
@@ -1289,6 +1334,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (changes.googlePhotoDownloadStatus) renderGooglePhotoDownloadStatus();
     if (changes.imageCollectStatus) renderImageCollectStatus();
     if (changes.siteCaptureStatus) renderSiteCaptureStatus();
+    if (changes.metaCollectStatus) renderMetaCollectStatus();
     if (changes.records) {
       renderList(Array.isArray(changes.records.newValue) ? changes.records.newValue : []);
       renderSheetSyncStatus();
@@ -1320,6 +1366,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("imageCollectFindBtn").addEventListener("click", handleImageCollectFind);
   document.getElementById("imageCollectStartBtn").addEventListener("click", handleImageCollectStart);
   document.getElementById("siteCaptureStartBtn").addEventListener("click", handleSiteCaptureStart);
+  document.getElementById("metaCollectStartBtn").addEventListener("click", handleMetaCollectStart);
   document.getElementById("googleReviewStartBtn").addEventListener("click", handleGoogleReviewStart);
   document.getElementById("googleReviewStopBtn").addEventListener("click", handleGoogleReviewStop);
   document.getElementById("googleReviewCollectBtn").addEventListener("click", handleGoogleReviewCollect);
