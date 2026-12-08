@@ -380,6 +380,14 @@
   <div class="section-desc">수집한 리뷰+사진으로 쓰레드(Threads)에 올릴 짧은 글을 여러 개 한 번에 만듭니다. 글 1개마다 사진을 지정한 장수씩 짝지어서, 서로 다른 리뷰/사진으로 뽑습니다.</div>
   <button id="openThreadsWriterBtn">쓰레드 홍보글 도구 열기</button>
 
+  <hr />
+  <div class="section-title">사이트 이미지 모음 다운로드 (베타)</div>
+  <div class="section-desc">이미지를 모으고 싶은 사이트의 탭을 열어둔 채로 사용하세요. 그 사이트의 메뉴(카테고리)를 찾아 보여주면, 원하는 카테고리만 골라서 이미지를 한 번에 받을 수 있습니다. 카테고리별로 폴더가 나뉘어 저장되어 어느 카테고리에서 나온 이미지인지 바로 구분됩니다. (저작권: 사이트에 있는 이미지이니 다른 용도로 쓰려면 소유자 허락이 필요할 수 있습니다)</div>
+  <button id="imageCollectFindBtn">이 사이트 카테고리 찾기</button>
+  <div id="imageCollectList" class="section-desc" style="margin-top:-2px;"></div>
+  <button id="imageCollectStartBtn" style="display:none;">선택한 카테고리 이미지 다운로드</button>
+  <div id="imageCollectProgress" class="section-desc" style="margin-top:-2px;"></div>
+
   <div id="list"></div>
   <script src="shared.js"></script>
   <script src="popup.js"></script>

@@ -1231,6 +1231,117 @@ function sanitizeForFilename(s) {
   return (s || "").replace(/[\\/:*?"<>|]/g, "_").trim();
 }
 
+// ---------- 사이트 이미지 모음 다운로드 ----------
+// popup.js 가 활성 탭에서 미리 찾아 보여준 카테고리(메뉴) 링크 중 고른 것만 넘겨주면,
+// 그 탭 안에서(=같은 출처라 CORS 제약 없이) 각 카테고리 페이지를 fetch 해 <img> 주소를 모으고,
+// 실제 다운로드는 chrome.downloads 로 "사이트이미지/<사이트명>/<카테고리명>/..." 에 받는다.
+// 리뷰 사진 다운로드(startPlacePhotoDownload)와 같은 구조 — 팝업을 닫아도 계속 진행된다.
+let imageCollectRunning = false;
+const IMAGE_COLLECT_MAX_CATEGORIES = 40;
+const IMAGE_COLLECT_MAX_PER_CATEGORY = 300;
+const IMAGE_EXT_RE = /\.(jpg|jpeg|png|webp|gif|svg)(?:[?&]|$)/i;
+
+async function getImageCollectStatus() {
+  const { imageCollectStatus } = await chrome.storage.local.get("imageCollectStatus");
+  return (
+    imageCollectStatus || { running: false, catTotal: 0, catDone: 0, done: 0, failed: 0, currentCategory: "", error: "" }
+  );
+}
+
+async function setImageCollectStatus(patch) {
+  const current = await getImageCollectStatus();
+  await chrome.storage.local.set({ imageCollectStatus: { ...current, ...patch } });
+}
+
+async function collectImageUrlsFromPage(tabId, pageUrl) {
+  try {
+    const injected = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: (url) => {
+        return fetch(url)
+          .then((r) => (r.ok ? r.text() : ""))
+          .then((html) => {
+            if (!html) return [];
+            const doc = new DOMParser().parseFromString(html, "text/html");
+            const urls = [...doc.querySelectorAll("img[src], img[data-src]")]
+              .map((img) => img.getAttribute("src") || img.getAttribute("data-src"))
+              .filter(Boolean)
+              .map((src) => {
+                try {
+                  return new URL(src, url).href;
+                } catch (_) {
+                  return null;
+                }
+              })
+              .filter(Boolean);
+            return [...new Set(urls)];
+          })
+          .catch(() => []);
+      },
+      args: [pageUrl],
+    });
+    const result = injected && injected[0] && injected[0].result;
+    return Array.isArray(result) ? result : [];
+  } catch (err) {
+    return [];
+  }
+}
+
+async function startImageCollect(tabId, siteLabel, categories) {
+  if (imageCollectRunning) return { ok: false, reason: "already_running" };
+  const cats = (Array.isArray(categories) ? categories : []).slice(0, IMAGE_COLLECT_MAX_CATEGORIES);
+  if (cats.length === 0) return { ok: false, reason: "no_categories" };
+
+  imageCollectRunning = true;
+  await setImageCollectStatus({
+    running: true,
+    catTotal: cats.length,
+    catDone: 0,
+    done: 0,
+    failed: 0,
+    currentCategory: "",
+    error: "",
+  });
+
+  const siteFolder = sanitizeForFilename(siteLabel) || "사이트";
+  const seenImages = new Set();
+  let done = 0;
+  let failed = 0;
+  let catDone = 0;
+
+  for (const cat of cats) {
+    await setImageCollectStatus({ currentCategory: cat.label });
+    const imageUrls = await collectImageUrlsFromPage(tabId, cat.url);
+    const catFolder = sanitizeForFilename(cat.label) || `카테고리${catDone + 1}`;
+
+    let idx = 0;
+    for (const url of imageUrls.slice(0, IMAGE_COLLECT_MAX_PER_CATEGORY)) {
+      if (seenImages.has(url)) continue; // 여러 카테고리에 같이 나오는 공통 이미지(로고 등) 중복 방지
+      seenImages.add(url);
+      idx++;
+      const extMatch = url.match(IMAGE_EXT_RE);
+      const ext = extMatch ? extMatch[1].toLowerCase() : "jpg";
+      const filename = `사이트이미지/${siteFolder}/${catFolder}/${String(idx).padStart(3, "0")}.${ext}`;
+
+      try {
+        await chrome.downloads.download({ url, filename, saveAs: false });
+      } catch (err) {
+        failed++;
+      }
+      done++;
+      await setImageCollectStatus({ done, failed });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+
+    catDone++;
+    await setImageCollectStatus({ catDone });
+  }
+
+  imageCollectRunning = false;
+  await setImageCollectStatus({ running: false, done, failed, currentCategory: "" });
+  return { ok: true };
+}
+
 async function startPlacePhotoDownload(reviews) {
   if (placePhotoDownloadRunning) return { ok: false, reason: "already_running" };
 
@@ -2376,6 +2487,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     getPlacePhotoDownloadStatus().then(sendResponse);
     return true;
   }
+  if (message && message.type === "START_IMAGE_COLLECT" && Array.isArray(message.categories)) {
+    startImageCollect(message.tabId, message.siteLabel, message.categories).then(sendResponse);
+    return true;
+  }
+  if (message && message.type === "GET_IMAGE_COLLECT_STATUS") {
+    getImageCollectStatus().then(sendResponse);
+    return true;
+  }
   if (message && message.type === "START_MAIL_AUTOSEND" && Array.isArray(message.queue)) {
     startMailAutosend(message.queue, message.countdownSeconds, message.perHour, message.sheetUrl, message.dailyLimit).then(
       sendResponse
@@ -2476,6 +2595,10 @@ chrome.commands.onCommand.addListener(async (command) => {
   const googlePhotoStatus = await getGooglePhotoDownloadStatus();
   if (googlePhotoStatus.running && !googlePhotoDownloadRunning) {
     await setGooglePhotoDownloadStatus({ running: false, error: "interrupted" });
+  }
+  const imageCollectStatus = await getImageCollectStatus();
+  if (imageCollectStatus.running && !imageCollectRunning) {
+    await setImageCollectStatus({ running: false, error: "interrupted" });
   }
   // Unlike the two above, an active repeat cycle isn't marked
   // "interrupted" here — its REPEAT_CYCLE_ALARM_NAME alarm survives this

@@ -602,6 +602,132 @@ async function renderPlacePhotoDownloadStatus() {
   }
 }
 
+// ---------- 사이트 이미지 모음 다운로드 ----------
+// 열려 있는 탭(사용자가 보고 있는 실제 사이트)에서 메뉴(카테고리) 링크를 먼저 찾아 보여주고,
+// 고른 카테고리만 background 가 순서대로 열어 이미지 주소를 모은 뒤 chrome.downloads 로
+// "사이트이미지/<사이트명>/<카테고리명>/..." 폴더에 받습니다 — 사진 다운로드 기능과 같은 방식.
+let imageCollectCandidates = [];
+let imageCollectSite = { tabId: null, label: "" };
+
+async function handleImageCollectFind() {
+  setStatus("");
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab || !tab.id || !/^https?:/.test(tab.url || "")) {
+    setStatus("먼저 이미지를 모을 사이트 탭을 열고, 그 탭에서 확장프로그램 아이콘을 눌러주세요.", "error");
+    return;
+  }
+
+  let results = [];
+  try {
+    const injected = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => {
+        const origin = location.origin;
+        const seen = new Set();
+        const out = [];
+        const links = document.querySelectorAll(
+          "nav a[href], header a[href], [class*='nav'] a[href], [class*='gnb'] a[href], [class*='menu'] a[href]"
+        );
+        links.forEach((a) => {
+          try {
+            const u = new URL(a.getAttribute("href"), location.href);
+            if (u.origin !== origin) return;
+            const key = u.href.split("#")[0];
+            if (!key || seen.has(key)) return;
+            const label = (a.textContent || "").trim().replace(/\s+/g, " ").slice(0, 30);
+            if (!label) return;
+            seen.add(key);
+            out.push({ label, url: key });
+          } catch (_) {
+            // 상대/잘못된 href는 건너뜀
+          }
+        });
+        return [{ label: "현재 페이지", url: location.href }, ...out].slice(0, 40);
+      },
+    });
+    results = (injected && injected[0] && injected[0].result) || [];
+  } catch (err) {
+    setStatus("이 페이지에서는 카테고리를 찾을 수 없습니다 (브라우저 내부 페이지 등에서는 동작하지 않습니다).", "error");
+    return;
+  }
+
+  imageCollectCandidates = Array.isArray(results) ? results : [];
+  if (imageCollectCandidates.length === 0) {
+    setStatus("메뉴(카테고리) 링크를 찾지 못했습니다.", "error");
+    return;
+  }
+  imageCollectSite = { tabId: tab.id, label: tab.title || tab.url };
+  renderImageCollectList();
+}
+
+function renderImageCollectList() {
+  const box = document.getElementById("imageCollectList");
+  box.innerHTML = "";
+  imageCollectCandidates.forEach((item, i) => {
+    const label = document.createElement("label");
+    label.style.display = "block";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = true;
+    cb.dataset.idx = String(i);
+    label.appendChild(cb);
+    label.appendChild(document.createTextNode(" " + item.label));
+    box.appendChild(label);
+  });
+  document.getElementById("imageCollectStartBtn").style.display = "";
+}
+
+async function handleImageCollectStart() {
+  const box = document.getElementById("imageCollectList");
+  const checked = [...box.querySelectorAll("input[type=checkbox]:checked")].map(
+    (cb) => imageCollectCandidates[Number(cb.dataset.idx)]
+  );
+  if (checked.length === 0) {
+    setStatus("다운로드할 카테고리를 1개 이상 선택하세요.", "error");
+    return;
+  }
+
+  const ok = window.confirm(
+    `선택한 ${checked.length}개 카테고리의 이미지를 다운로드합니다 (다운로드 폴더 안 "사이트이미지" 폴더 밑에 카테고리별로 나뉘어 저장됩니다).\n` +
+      `※ 사이트에 있는 이미지입니다 — 다른 용도로 재사용하려면 저작권상 사이트 소유자의 허락이 필요할 수 있습니다.\n` +
+      `원본 탭을 닫지 말고 그대로 열어두세요. 팝업은 닫아도 백그라운드에서 계속 진행됩니다.\n계속할까요?`
+  );
+  if (!ok) return;
+
+  const response = await chrome.runtime.sendMessage({
+    type: "START_IMAGE_COLLECT",
+    tabId: imageCollectSite.tabId,
+    siteLabel: imageCollectSite.label,
+    categories: checked,
+  });
+  if (response && response.ok === false) {
+    if (response.reason === "already_running") setStatus("이미 이미지 다운로드가 진행 중입니다.", "error");
+    else setStatus("다운로드를 시작하지 못했습니다. 원본 탭이 닫혀 있지 않은지 확인해주세요.", "error");
+    return;
+  }
+  setStatus("이미지 다운로드를 시작했습니다 — 팝업을 닫아도 계속됩니다.", "ok");
+  renderImageCollectStatus();
+}
+
+async function renderImageCollectStatus() {
+  const status = await chrome.runtime.sendMessage({ type: "GET_IMAGE_COLLECT_STATUS" });
+  const el = document.getElementById("imageCollectProgress");
+  if (!el) return;
+  if (!status || (!status.running && !status.total && !status.done)) {
+    el.textContent = "";
+    return;
+  }
+  if (status.running) {
+    el.innerHTML = `카테고리 ${status.catDone} / ${status.catTotal} 처리 중 — 이미지 <b>${status.done}</b>장 받음${
+      status.failed ? ` (실패 ${status.failed}장)` : ""
+    }${status.currentCategory ? ` · 지금: ${status.currentCategory}` : ""}`;
+  } else if (status.error === "interrupted") {
+    el.textContent = `크롬이 확장프로그램을 잠시 재시작해 중단됐습니다 (이미지 ${status.done}장까지 받음). 필요하면 다시 시작해주세요.`;
+  } else {
+    el.textContent = `이미지 다운로드 완료: ${status.done - status.failed}장 (실패 ${status.failed}장, 카테고리 ${status.catTotal}개)`;
+  }
+}
+
 async function renderPlaceReviewStatus() {
   const status = await chrome.runtime.sendMessage({ type: "GET_PLACE_REVIEW_STATUS" });
   const el = document.getElementById("placeReviewProgress");
@@ -1092,6 +1218,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   renderPlacePhotoDownloadStatus();
   renderGoogleReviewStatus();
   renderGooglePhotoDownloadStatus();
+  renderImageCollectStatus();
 
   if (batchStatus && batchStatus.running) {
     // The stored state says a batch is running; ping the background
@@ -1109,6 +1236,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (changes.placePhotoDownloadStatus) renderPlacePhotoDownloadStatus();
     if (changes.googleReviewStatus) renderGoogleReviewStatus();
     if (changes.googlePhotoDownloadStatus) renderGooglePhotoDownloadStatus();
+    if (changes.imageCollectStatus) renderImageCollectStatus();
     if (changes.records) {
       renderList(Array.isArray(changes.records.newValue) ? changes.records.newValue : []);
       renderSheetSyncStatus();
@@ -1137,6 +1265,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("placeReviewStopBtn").addEventListener("click", handlePlaceReviewStop);
   document.getElementById("placeReviewDownloadBtn").addEventListener("click", handlePlaceReviewDownload);
   document.getElementById("placeReviewPhotosDownloadBtn").addEventListener("click", handlePlaceReviewPhotosDownload);
+  document.getElementById("imageCollectFindBtn").addEventListener("click", handleImageCollectFind);
+  document.getElementById("imageCollectStartBtn").addEventListener("click", handleImageCollectStart);
   document.getElementById("googleReviewStartBtn").addEventListener("click", handleGoogleReviewStart);
   document.getElementById("googleReviewStopBtn").addEventListener("click", handleGoogleReviewStop);
   document.getElementById("googleReviewCollectBtn").addEventListener("click", handleGoogleReviewCollect);
