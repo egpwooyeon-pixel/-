@@ -1342,6 +1342,143 @@ async function startImageCollect(tabId, siteLabel, categories) {
   return { ok: true };
 }
 
+// ---------- 모든카테고리 전체캡처 (사이트 전체 화면 캡처) ----------
+// "카테고리 찾기"로 찾은 목록 중 고른 카테고리(홈 포함)를 순서대로 방문해, 보이는 부분만이 아니라
+// 페이지 전체 길이를 캡처한다. chrome.tabs.captureVisibleTab 은 보이는 영역만 찍히므로,
+// 크롬 개발자도구 프로토콜(CDP, chrome.debugger)의 Page.captureScreenshot(captureBeyondViewport)
+// 을 대신 쓴다 — 캡처하는 동안 "확장프로그램이 디버깅 중" 알림 막대가 잠깐 뜨는 건 정상이다.
+// 사용자 탭은 건드리지 않고, 이 작업 전용 백그라운드 탭을 하나 열어 순서대로 이동하며 쓰고 끝나면 닫는다.
+let siteCaptureRunning = false;
+const SITE_CAPTURE_MAX_CATEGORIES = 40;
+
+async function getSiteCaptureStatus() {
+  const { siteCaptureStatus } = await chrome.storage.local.get("siteCaptureStatus");
+  return siteCaptureStatus || { running: false, catTotal: 0, catDone: 0, failed: 0, currentCategory: "", error: "" };
+}
+
+async function setSiteCaptureStatus(patch) {
+  const current = await getSiteCaptureStatus();
+  await chrome.storage.local.set({ siteCaptureStatus: { ...current, ...patch } });
+}
+
+function waitForTabComplete(tabId, timeoutMs = 20000) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      chrome.tabs.onUpdated.removeListener(listener);
+      resolve();
+    };
+    const listener = (id, info) => {
+      if (id === tabId && info.status === "complete") finish();
+    };
+    chrome.tabs.onUpdated.addListener(listener);
+    setTimeout(finish, timeoutMs); // 일부 사이트는 "complete" 가 끝까지 안 와서 보험으로 둠
+  });
+}
+
+async function triggerLazyLoad(tabId) {
+  // 스크롤해야 불러오는 이미지 대비: 끝까지 한 번 내렸다가 맨 위로 되돌림
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: async () => {
+        const height = document.body ? document.body.scrollHeight : 0;
+        const step = Math.max(400, Math.floor(window.innerHeight * 0.8) || 400);
+        for (let y = 0; y < height; y += step) {
+          window.scrollTo(0, y);
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        window.scrollTo(0, 0);
+        await new Promise((r) => setTimeout(r, 300));
+      },
+    });
+  } catch (err) {
+    // 스크롤 실패해도 캡처 자체는 계속 시도
+  }
+}
+
+async function captureFullPage(tabId) {
+  await chrome.debugger.attach({ tabId }, "1.3");
+  try {
+    const metrics = await chrome.debugger.sendCommand({ tabId }, "Page.getLayoutMetrics");
+    const size = metrics.cssContentSize || metrics.contentSize;
+    const width = Math.ceil(size.width);
+    const height = Math.ceil(size.height);
+    const result = await chrome.debugger.sendCommand({ tabId }, "Page.captureScreenshot", {
+      format: "png",
+      captureBeyondViewport: true,
+      clip: { x: 0, y: 0, width, height, scale: 1 },
+    });
+    return result.data; // base64 PNG
+  } finally {
+    try {
+      await chrome.debugger.detach({ tabId });
+    } catch (err) {
+      // 이미 떨어져 있으면 무시
+    }
+  }
+}
+
+async function startSiteCapture(siteLabel, categories) {
+  if (siteCaptureRunning) return { ok: false, reason: "already_running" };
+  const cats = (Array.isArray(categories) ? categories : []).slice(0, SITE_CAPTURE_MAX_CATEGORIES);
+  if (cats.length === 0) return { ok: false, reason: "no_categories" };
+
+  siteCaptureRunning = true;
+  await setSiteCaptureStatus({
+    running: true,
+    catTotal: cats.length,
+    catDone: 0,
+    failed: 0,
+    currentCategory: "",
+    error: "",
+  });
+
+  const siteFolder = sanitizeForFilename(siteLabel) || "사이트";
+  let catDone = 0;
+  let failed = 0;
+  let captureTab = null;
+
+  try {
+    captureTab = await chrome.tabs.create({ url: cats[0].url, active: false });
+    for (let i = 0; i < cats.length; i++) {
+      const cat = cats[i];
+      await setSiteCaptureStatus({ currentCategory: cat.label });
+      if (i > 0) {
+        await chrome.tabs.update(captureTab.id, { url: cat.url });
+      }
+      await waitForTabComplete(captureTab.id);
+      await new Promise((resolve) => setTimeout(resolve, 1000)); // 페이지 안정화 대기
+      await triggerLazyLoad(captureTab.id);
+
+      try {
+        const base64 = await captureFullPage(captureTab.id);
+        const catFolder = sanitizeForFilename(cat.label) || `카테고리${catDone + 1}`;
+        const filename = `모든카테고리 전체캡처/${siteFolder}/${catFolder}.png`;
+        await chrome.downloads.download({ url: `data:image/png;base64,${base64}`, filename, saveAs: false });
+      } catch (err) {
+        failed++;
+      }
+      catDone++;
+      await setSiteCaptureStatus({ catDone, failed });
+    }
+  } finally {
+    if (captureTab && captureTab.id) {
+      try {
+        await chrome.tabs.remove(captureTab.id);
+      } catch (err) {
+        // 이미 사용자가 닫았으면 무시
+      }
+    }
+  }
+
+  siteCaptureRunning = false;
+  await setSiteCaptureStatus({ running: false, failed, currentCategory: "" });
+  return { ok: true };
+}
+
 async function startPlacePhotoDownload(reviews) {
   if (placePhotoDownloadRunning) return { ok: false, reason: "already_running" };
 
@@ -2495,6 +2632,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     getImageCollectStatus().then(sendResponse);
     return true;
   }
+  if (message && message.type === "START_SITE_CAPTURE" && Array.isArray(message.categories)) {
+    startSiteCapture(message.siteLabel, message.categories).then(sendResponse);
+    return true;
+  }
+  if (message && message.type === "GET_SITE_CAPTURE_STATUS") {
+    getSiteCaptureStatus().then(sendResponse);
+    return true;
+  }
   if (message && message.type === "START_MAIL_AUTOSEND" && Array.isArray(message.queue)) {
     startMailAutosend(message.queue, message.countdownSeconds, message.perHour, message.sheetUrl, message.dailyLimit).then(
       sendResponse
@@ -2599,6 +2744,10 @@ chrome.commands.onCommand.addListener(async (command) => {
   const imageCollectStatus = await getImageCollectStatus();
   if (imageCollectStatus.running && !imageCollectRunning) {
     await setImageCollectStatus({ running: false, error: "interrupted" });
+  }
+  const siteCaptureStatus = await getSiteCaptureStatus();
+  if (siteCaptureStatus.running && !siteCaptureRunning) {
+    await setSiteCaptureStatus({ running: false, error: "interrupted" });
   }
   // Unlike the two above, an active repeat cycle isn't marked
   // "interrupted" here — its REPEAT_CYCLE_ALARM_NAME alarm survives this

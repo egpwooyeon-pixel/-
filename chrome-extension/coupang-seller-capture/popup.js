@@ -674,7 +674,7 @@ function renderImageCollectList() {
     label.appendChild(document.createTextNode(" " + item.label));
     box.appendChild(label);
   });
-  document.getElementById("imageCollectStartBtn").style.display = "";
+  document.getElementById("imageCollectActions").style.display = "";
 }
 
 async function handleImageCollectStart() {
@@ -725,6 +725,56 @@ async function renderImageCollectStatus() {
     el.textContent = `크롬이 확장프로그램을 잠시 재시작해 중단됐습니다 (이미지 ${status.done}장까지 받음). 필요하면 다시 시작해주세요.`;
   } else {
     el.textContent = `이미지 다운로드 완료: ${status.done - status.failed}장 (실패 ${status.failed}장, 카테고리 ${status.catTotal}개)`;
+  }
+}
+
+async function handleSiteCaptureStart() {
+  const box = document.getElementById("imageCollectList");
+  const checked = [...box.querySelectorAll("input[type=checkbox]:checked")].map(
+    (cb) => imageCollectCandidates[Number(cb.dataset.idx)]
+  );
+  if (checked.length === 0) {
+    setStatus("캡처할 카테고리를 1개 이상 선택하세요.", "error");
+    return;
+  }
+
+  const ok = window.confirm(
+    `선택한 ${checked.length}개 카테고리의 화면 전체를 캡처합니다 (다운로드 폴더 안 "모든카테고리 전체캡처" 폴더 밑에 카테고리별로 저장됩니다).\n` +
+      `캡처하는 동안 별도 탭이 새로 열렸다 닫히고, 화면 위에 "확장프로그램이 디버깅 중" 알림이 잠깐 뜰 수 있는데 정상입니다.\n` +
+      `원본 탭을 닫지 말고 그대로 열어두세요. 팝업은 닫아도 백그라운드에서 계속 진행됩니다.\n계속할까요?`
+  );
+  if (!ok) return;
+
+  const response = await chrome.runtime.sendMessage({
+    type: "START_SITE_CAPTURE",
+    siteLabel: imageCollectSite.label,
+    categories: checked,
+  });
+  if (response && response.ok === false) {
+    if (response.reason === "already_running") setStatus("이미 전체화면 캡처가 진행 중입니다.", "error");
+    else setStatus("캡처를 시작하지 못했습니다.", "error");
+    return;
+  }
+  setStatus("전체화면 캡처를 시작했습니다 — 팝업을 닫아도 계속됩니다.", "ok");
+  renderSiteCaptureStatus();
+}
+
+async function renderSiteCaptureStatus() {
+  const status = await chrome.runtime.sendMessage({ type: "GET_SITE_CAPTURE_STATUS" });
+  const el = document.getElementById("siteCaptureProgress");
+  if (!el) return;
+  if (!status || (!status.running && !status.catTotal)) {
+    el.textContent = "";
+    return;
+  }
+  if (status.running) {
+    el.innerHTML = `전체화면 캡처 중 — 카테고리 <b>${status.catDone}</b> / ${status.catTotal}${
+      status.failed ? ` (실패 ${status.failed}개)` : ""
+    }${status.currentCategory ? ` · 지금: ${status.currentCategory}` : ""}`;
+  } else if (status.error === "interrupted") {
+    el.textContent = `크롬이 확장프로그램을 잠시 재시작해 중단됐습니다 (카테고리 ${status.catDone}/${status.catTotal}까지 캡처함). 필요하면 다시 시작해주세요.`;
+  } else {
+    el.textContent = `전체화면 캡처 완료: ${status.catDone - status.failed}개 (실패 ${status.failed}개, 카테고리 ${status.catTotal}개)`;
   }
 }
 
@@ -1219,6 +1269,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   renderGoogleReviewStatus();
   renderGooglePhotoDownloadStatus();
   renderImageCollectStatus();
+  renderSiteCaptureStatus();
 
   if (batchStatus && batchStatus.running) {
     // The stored state says a batch is running; ping the background
@@ -1237,6 +1288,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (changes.googleReviewStatus) renderGoogleReviewStatus();
     if (changes.googlePhotoDownloadStatus) renderGooglePhotoDownloadStatus();
     if (changes.imageCollectStatus) renderImageCollectStatus();
+    if (changes.siteCaptureStatus) renderSiteCaptureStatus();
     if (changes.records) {
       renderList(Array.isArray(changes.records.newValue) ? changes.records.newValue : []);
       renderSheetSyncStatus();
@@ -1267,6 +1319,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("placeReviewPhotosDownloadBtn").addEventListener("click", handlePlaceReviewPhotosDownload);
   document.getElementById("imageCollectFindBtn").addEventListener("click", handleImageCollectFind);
   document.getElementById("imageCollectStartBtn").addEventListener("click", handleImageCollectStart);
+  document.getElementById("siteCaptureStartBtn").addEventListener("click", handleSiteCaptureStart);
   document.getElementById("googleReviewStartBtn").addEventListener("click", handleGoogleReviewStart);
   document.getElementById("googleReviewStopBtn").addEventListener("click", handleGoogleReviewStop);
   document.getElementById("googleReviewCollectBtn").addEventListener("click", handleGoogleReviewCollect);
