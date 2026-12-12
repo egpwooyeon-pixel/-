@@ -1891,6 +1891,26 @@ async function openUnfocusedWindow(url) {
   return { windowId: win ? win.id : null, tabId: tab ? tab.id : null };
 }
 
+// 포커스 없는 창으로 옮긴 뒤에도 내용이 안 떴을 경우를 대비한 추가 안전장치: 크롬 개발자도구
+// 프로토콜(CDP, "모든카테고리 전체캡처"에서 이미 쓰는 chrome.debugger)에는 바로 이 상황("백그라운드
+// 취급을 받아 멈춰있는 탭을 정상 취급하게 강제")을 위한 전용 명령(Page.setWebLifecycleState)이
+// 있다. 매 네비게이션 직후 짧게 붙었다 떼는 식으로 호출해, 실패해도(디버거 거부 등) 조용히 넘어간다.
+async function forceTabActive(tabId) {
+  try {
+    await chrome.debugger.attach({ tabId }, "1.3");
+    await chrome.debugger.sendCommand({ tabId }, "Page.enable");
+    await chrome.debugger.sendCommand({ tabId }, "Page.setWebLifecycleState", { state: "active" });
+  } catch (err) {
+    // 이미 붙어있거나 거부되어도 나머지 흐름은 계속 진행
+  } finally {
+    try {
+      await chrome.debugger.detach({ tabId });
+    } catch (err) {
+      // 이미 떨어져 있으면 무시
+    }
+  }
+}
+
 async function closeUnfocusedWindow(windowId) {
   if (!windowId) return;
   try {
@@ -1938,6 +1958,7 @@ async function collectForKeyword(listTabId, detailWinRef, keyword) {
         await chrome.tabs.update(detailWinRef.tabId, { url: entryUrl });
       }
       await waitForTabComplete(detailWinRef.tabId);
+      await forceTabActive(detailWinRef.tabId);
       await waitForPlaceDetailReady(detailWinRef.tabId);
       await new Promise((resolve) => setTimeout(resolve, 300)); // 내용이 막 나타난 직후의 짧은 추가 렌더링 대비
 
@@ -1991,6 +2012,7 @@ async function startNaverPlaceSearchCollection(keywords) {
         await chrome.tabs.update(listWinRef.tabId, { url: searchUrl });
       }
       await waitForTabComplete(listWinRef.tabId);
+      await forceTabActive(listWinRef.tabId);
       await new Promise((resolve) => setTimeout(resolve, 1200));
 
       await collectForKeyword(listWinRef.tabId, detailWinRef, keyword);
