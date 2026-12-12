@@ -1383,6 +1383,14 @@ function waitForTabComplete(tabId, timeoutMs = 20000) {
 // 대신, 모든 트랜지션·애니메이션 길이를 사실상 0으로 강제해서 "끝난 상태"가 즉시 적용되게 한다
 // (스크린샷 자동화 도구들이 흔히 쓰는 방식). 실제 스크롤 위치에 반응하는 로직(IntersectionObserver
 // 등) 자체는 그대로 작동하고, 그 반응이 눈에 보이기까지 걸리는 "시간"만 없앤다.
+//
+// 이것만으로 안 되고, 캡처 결과에 "위·아래는 제대로 나오는데 중간이 통째로 비는" 패턴이
+// 계속되는 건 타이밍 문제가 아니라 CSS `content-visibility: auto` 때문일 가능성이 높다 — 요즘
+// 성능 최적화로 많이 쓰는 속성인데, 화면에서 먼 영역은 브라우저가 아예 렌더링 자체를 건너뛴다.
+// captureBeyondViewport(화면보다 훨씬 큰 영역을 한 번에 캡처)로 찍을 때 특히 이 문제가 알려져
+// 있어서(퍼핏티어 등 다른 전체 페이지 캡처 도구에서도 같은 증상이 보고됨), 모든 요소에
+// `content-visibility: visible` 을 강제로 덮어써 건너뛰지 못하게 한다. 더불어 <img loading="lazy">
+// 처럼 "화면 근처에서만" 불러오는 네이티브 지연 로딩도 강제로 즉시 로드되게 바꾼다.
 async function disableAnimationsForCapture(tabId) {
   try {
     await chrome.scripting.insertCSS({
@@ -1393,7 +1401,25 @@ async function disableAnimationsForCapture(tabId) {
         transition-duration: 0.001s !important;
         transition-delay: 0s !important;
         scroll-behavior: auto !important;
+        content-visibility: visible !important;
+        contain-intrinsic-size: auto !important;
+        contain: none !important;
       }`,
+    });
+  } catch (err) {
+    // 실패해도 캡처 자체는 계속 시도
+  }
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        document.querySelectorAll('img[loading="lazy"]').forEach((img) => {
+          img.loading = "eager";
+        });
+        document.querySelectorAll('iframe[loading="lazy"]').forEach((f) => {
+          f.loading = "eager";
+        });
+      },
     });
   } catch (err) {
     // 실패해도 캡처 자체는 계속 시도
