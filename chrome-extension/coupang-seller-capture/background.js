@@ -1731,18 +1731,23 @@ async function scrollPlaceListFrame(tabId, frameId) {
     await chrome.scripting.executeScript({
       target: { tabId, frameIds: [frameId] },
       func: () => {
-        // 목록은 보통 자체 스크롤 영역(div)을 쓰므로, 문서 전체가 아니라
-        // "가장 많이 스크롤되는 요소"를 찾아 그 안을 끝까지 내린다.
-        let best = null;
-        let bestScrollable = 0;
-        document.querySelectorAll("*").forEach((el) => {
-          const canScroll = el.scrollHeight - el.clientHeight;
-          if (canScroll > bestScrollable && el.scrollHeight > 200) {
-            bestScrollable = canScroll;
-            best = el;
+        // "문서 전체에서 가장 스크롤 가능한 요소를 찾는" 방식은 목록과 무관한 엉뚱한
+        // 요소(지도 타일, 숨겨진 영역 등)를 집어서 실제로는 목록이 안 내려가는 문제가
+        // 있었다. 대신 실제 목록 항목(업체 링크)에서 시작해 조상 쪽으로 올라가며
+        // "스크롤되는 조상"을 찾는다 — 구글 리뷰 자동 스크롤에 이미 쓰는 것과 같은 방식.
+        const findScrollableAncestor = (el) => {
+          let node = el ? el.parentElement : null;
+          while (node && node !== document.body && node !== document.documentElement) {
+            const style = window.getComputedStyle(node);
+            if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight + 2) return node;
+            node = node.parentElement;
           }
-        });
-        const target = best || document.scrollingElement || document.documentElement;
+          return null;
+        };
+        const links = document.querySelectorAll('a[href*="/place/"]');
+        const lastLink = links[links.length - 1];
+        const container = lastLink ? findScrollableAncestor(lastLink) : null;
+        const target = container || document.scrollingElement || document.documentElement;
         target.scrollTop = target.scrollHeight;
       },
     });
@@ -1778,7 +1783,17 @@ async function extractPlaceDetailAnyFrame(tabId) {
   try {
     results = await chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
-      func: () => {
+      func: async () => {
+        // 업체를 바꿔 열어도 이전에 보고 있던 탭("리뷰"/"사진" 등)이 그대로 유지되는 경우가
+        // 있어서, 인스타그램 등 링크가 있는 "홈" 탭을 매번 명시적으로 눌러준다. 이미 홈이어도
+        // 다시 눌러서 해될 건 없으므로, 찾았으면 조건 없이 클릭한다.
+        const tabCandidates = Array.from(document.querySelectorAll('a, button, [role="tab"], li'));
+        const homeTab = tabCandidates.find((el) => (el.textContent || "").trim() === "홈");
+        if (homeTab) {
+          homeTab.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
+          await new Promise((r) => setTimeout(r, 500));
+        }
+
         const bodyText = document.body ? document.body.innerText : "";
         const hasSocial = document.querySelector(
           'a[href*="instagram.com"], a[href*="facebook.com"], a[href*="blog.naver.com"]'
