@@ -1379,19 +1379,31 @@ function waitForTabComplete(tabId, timeoutMs = 20000) {
 }
 
 async function triggerLazyLoad(tabId) {
-  // 스크롤해야 불러오는 이미지 대비: 끝까지 한 번 내렸다가 맨 위로 되돌림
+  // 스크롤해야만 나오는 화면(지연 로딩, 스크롤 reveal 애니메이션, 무한스크롤 추가 로딩) 대비:
+  // 끝까지 천천히 내리면서 구간마다 충분히 기다리고, 그 사이 페이지 길이가 더 늘어났으면
+  // (무한스크롤처럼 계속 추가되는 경우) 늘어난 만큼 다시 내리는 걸 최대 3번까지 반복한다.
+  // 그래도 못 잡는 극단적인 무한스크롤 페이지는 한계가 있을 수 있다.
   try {
     await chrome.scripting.executeScript({
       target: { tabId },
       func: async () => {
-        const height = document.body ? document.body.scrollHeight : 0;
-        const step = Math.max(400, Math.floor(window.innerHeight * 0.8) || 400);
-        for (let y = 0; y < height; y += step) {
-          window.scrollTo(0, y);
-          await new Promise((r) => setTimeout(r, 120));
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        let lastHeight = 0;
+        for (let pass = 0; pass < 3; pass++) {
+          const height = document.body ? document.body.scrollHeight : 0;
+          const step = Math.max(300, Math.floor(window.innerHeight * 0.7) || 300);
+          for (let y = 0; y < height; y += step) {
+            window.scrollTo(0, y);
+            await sleep(350); // 구간마다 이미지/애니메이션이 실제로 뜰 시간을 줌
+          }
+          window.scrollTo(0, document.body.scrollHeight);
+          await sleep(700); // 맨 아래에서 한 번 더 대기 — "스크롤해야만 나오는" 마지막 구간 대비
+          const newHeight = document.body ? document.body.scrollHeight : 0;
+          if (newHeight <= lastHeight) break; // 더 이상 안 늘어나면 끝
+          lastHeight = newHeight;
         }
         window.scrollTo(0, 0);
-        await new Promise((r) => setTimeout(r, 300));
+        await sleep(400);
       },
     });
   } catch (err) {
