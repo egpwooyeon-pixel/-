@@ -1451,22 +1451,31 @@ async function startSiteCapture(siteLabel, categories) {
   const siteFolder = sanitizeForFilename(siteLabel) || "사이트";
   let catDone = 0;
   let failed = 0;
-  let captureTab = null;
+  const captureWinRef = { windowId: null, tabId: null };
 
   try {
-    captureTab = await chrome.tabs.create({ url: cats[0].url, active: false });
     for (let i = 0; i < cats.length; i++) {
       const cat = cats[i];
       await setSiteCaptureStatus({ currentCategory: cat.label });
-      if (i > 0) {
-        await chrome.tabs.update(captureTab.id, { url: cat.url });
+      // 백그라운드 탭(active:false)은 크롬이 리소스 절약을 위해 렌더링을 미루거나, 스크롤 reveal
+      // 애니메이션처럼 "화면에 보여야" 트리거되는 내용이 안 뜨는 문제가 있어서(실제로 확인됨 —
+      // 사용자가 직접 찍은 스크린샷과 달리 본문 아래쪽이 통째로 빈 채로 캡처됨), 네이버 지도
+      // 수집 기능과 같은 방식으로 포커스 없는 작은 창에서 열고, CDP로 한 번 더 "백그라운드
+      // 취급하지 말라"고 지시한다.
+      if (!captureWinRef.tabId) {
+        const w = await openUnfocusedWindow(cat.url);
+        captureWinRef.windowId = w.windowId;
+        captureWinRef.tabId = w.tabId;
+      } else {
+        await chrome.tabs.update(captureWinRef.tabId, { url: cat.url });
       }
-      await waitForTabComplete(captureTab.id);
+      await waitForTabComplete(captureWinRef.tabId);
+      await forceTabActive(captureWinRef.tabId);
       await new Promise((resolve) => setTimeout(resolve, 1000)); // 페이지 안정화 대기
-      await triggerLazyLoad(captureTab.id);
+      await triggerLazyLoad(captureWinRef.tabId);
 
       try {
-        const base64 = await captureFullPage(captureTab.id);
+        const base64 = await captureFullPage(captureWinRef.tabId);
         const catFolder = sanitizeForFilename(cat.label) || `카테고리${catDone + 1}`;
         const filename = `모든카테고리 전체캡처/${siteFolder}/${catFolder}.png`;
         await chrome.downloads.download({ url: `data:image/png;base64,${base64}`, filename, saveAs: false });
@@ -1477,13 +1486,7 @@ async function startSiteCapture(siteLabel, categories) {
       await setSiteCaptureStatus({ catDone, failed });
     }
   } finally {
-    if (captureTab && captureTab.id) {
-      try {
-        await chrome.tabs.remove(captureTab.id);
-      } catch (err) {
-        // 이미 사용자가 닫았으면 무시
-      }
-    }
+    await closeUnfocusedWindow(captureWinRef.windowId);
   }
 
   siteCaptureRunning = false;
