@@ -483,6 +483,113 @@ const PLACE_REVIEW_CSV_COLUMNS = [
   { key: "capturedAt", header: "캡처일시" },
 ];
 
+// --- 네이버 지도 검색결과 목록 수집 (베타) ---------------------------
+const NAVER_PLACE_SEARCH_CSV_COLUMNS = [
+  { key: "name", header: "상호명" },
+  { key: "rating", header: "평점" },
+  { key: "reviewCount", header: "리뷰수" },
+  { key: "phone", header: "전화번호" },
+  { key: "website", header: "홈페이지" },
+  { key: "instagram", header: "인스타그램" },
+  { key: "blog", header: "블로그" },
+  { key: "facebook", header: "페이스북" },
+  { key: "placeId", header: "플레이스ID" },
+  { key: "url", header: "상세페이지 URL" },
+  { key: "rawText", header: "상세페이지 원문(참고용)" },
+];
+
+function buildNaverPlaceSearchCsv(rows) {
+  const header = NAVER_PLACE_SEARCH_CSV_COLUMNS.map((c) => csvEscape(c.header)).join(",");
+  const body = rows.map((r) => NAVER_PLACE_SEARCH_CSV_COLUMNS.map((c) => csvEscape(r[c.key])).join(","));
+  return [header, ...body].join("\r\n");
+}
+
+async function handleNaverPlaceSearchStart() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab || !tab.id) {
+    setStatus("현재 탭을 확인할 수 없습니다.", "error");
+    return;
+  }
+  if (!tab.url || !/map\.naver\.com/i.test(tab.url)) {
+    setStatus("네이버 지도(map.naver.com)에서 키워드로 검색한 뒤 사용해주세요.", "error");
+    return;
+  }
+
+  const ok = window.confirm(
+    `현재 탭의 검색결과 목록을 끝까지 스크롤하며 하나씩 열어서(최대 300곳) 정보를 모읍니다.\n` +
+      `인스타그램은 네이버 플레이스에 적힌 주소만 가져오고, 인스타그램 자체에는 들어가지 않습니다.\n` +
+      `업체 수가 많으면 꽤 오래 걸릴 수 있고, 아직 실제 화면에서 충분히 검증되지 않은 베타 기능입니다.\n시작할까요?`
+  );
+  if (!ok) return;
+
+  const response = await chrome.runtime.sendMessage({ type: "START_NAVER_PLACE_SEARCH", tabId: tab.id });
+  if (response && response.ok === false) {
+    if (response.reason === "already_running") setStatus("이미 목록 수집이 진행 중입니다.", "error");
+    else if (response.reason === "no_list") setStatus("검색결과 목록을 찾지 못했습니다. 키워드로 검색한 상태인지 확인해주세요.", "error");
+    else setStatus("목록 수집을 시작하지 못했습니다.", "error");
+    return;
+  }
+  setStatus("네이버 지도 검색결과 목록 수집을 시작했습니다 — 팝업을 닫아도 계속됩니다.", "ok");
+  renderNaverPlaceSearchStatus();
+}
+
+async function handleNaverPlaceSearchStop() {
+  await chrome.runtime.sendMessage({ type: "STOP_NAVER_PLACE_SEARCH" });
+  setStatus("목록 수집을 중지했습니다.", "ok");
+  renderNaverPlaceSearchStatus();
+}
+
+async function handleNaverPlaceSearchDownload() {
+  const { naverPlaceSearchResults } = await chrome.storage.local.get("naverPlaceSearchResults");
+  const rows = Array.isArray(naverPlaceSearchResults) ? naverPlaceSearchResults : [];
+  if (rows.length === 0) {
+    setStatus("수집된 업체가 없습니다.", "error");
+    return;
+  }
+  const csv = "﻿" + buildNaverPlaceSearchCsv(rows);
+  const base64 = toBase64Utf8(csv);
+  const dateStr = formatDateTime(new Date()).replace(/[:\s]/g, "-");
+  try {
+    await chrome.downloads.download({
+      url: `data:text/csv;charset=utf-8;base64,${base64}`,
+      filename: `naver_place_search_${dateStr}.csv`,
+      saveAs: true,
+    });
+    setStatus("CSV 다운로드를 시작했습니다.", "ok");
+  } catch (err) {
+    setStatus("다운로드에 실패했습니다.", "error");
+  }
+}
+
+async function handleNaverPlaceSearchClear() {
+  const ok = window.confirm("수집된 업체 목록을 전부 지울까요?");
+  if (!ok) return;
+  await chrome.storage.local.set({ naverPlaceSearchResults: [] });
+  setStatus("수집된 업체 목록을 모두 지웠습니다.", "ok");
+  renderNaverPlaceSearchStatus();
+}
+
+async function renderNaverPlaceSearchStatus() {
+  const status = await chrome.runtime.sendMessage({ type: "GET_NAVER_PLACE_SEARCH_STATUS" });
+  const el = document.getElementById("naverPlaceSearchProgress");
+  if (!el) return;
+  if (!status || (!status.running && !status.collected)) {
+    el.textContent = "";
+    return;
+  }
+  if (status.running) {
+    el.innerHTML = `목록 수집 중 — <b>${status.collected}</b>곳 처리함`;
+  } else if (status.error === "no_list") {
+    el.textContent = "검색결과 목록을 찾지 못했습니다. 키워드로 검색한 상태인지 확인해주세요.";
+  } else if (status.error === "cancelled") {
+    el.textContent = `중지됨 (${status.collected}곳까지 처리함)`;
+  } else if (status.error === "interrupted") {
+    el.textContent = `크롬이 확장프로그램을 잠시 재시작해 중단됐습니다 (${status.collected}곳까지 처리함). 필요하면 다시 시작해주세요.`;
+  } else {
+    el.textContent = `목록 수집 완료: ${status.collected}곳 처리함`;
+  }
+}
+
 function buildPlaceReviewCsv(reviews) {
   const header = PLACE_REVIEW_CSV_COLUMNS.map((c) => csvEscape(c.header)).join(",");
   const rows = reviews.map((r) => {
@@ -1310,6 +1417,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   renderRepeatCycleStatus();
   renderPlaceReviewStatus();
   renderPlacePhotoDownloadStatus();
+  renderNaverPlaceSearchStatus();
   renderGoogleReviewStatus();
   renderGooglePhotoDownloadStatus();
   renderImageCollectStatus();
@@ -1330,6 +1438,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (changes.repeatCycleState) renderRepeatCycleStatus();
     if (changes.placeReviewStatus) renderPlaceReviewStatus();
     if (changes.placePhotoDownloadStatus) renderPlacePhotoDownloadStatus();
+    if (changes.naverPlaceSearchStatus) renderNaverPlaceSearchStatus();
     if (changes.googleReviewStatus) renderGoogleReviewStatus();
     if (changes.googlePhotoDownloadStatus) renderGooglePhotoDownloadStatus();
     if (changes.imageCollectStatus) renderImageCollectStatus();
@@ -1362,6 +1471,10 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("placeReviewStartBtn").addEventListener("click", handlePlaceReviewStart);
   document.getElementById("placeReviewStopBtn").addEventListener("click", handlePlaceReviewStop);
   document.getElementById("placeReviewDownloadBtn").addEventListener("click", handlePlaceReviewDownload);
+  document.getElementById("naverPlaceSearchStartBtn").addEventListener("click", handleNaverPlaceSearchStart);
+  document.getElementById("naverPlaceSearchStopBtn").addEventListener("click", handleNaverPlaceSearchStop);
+  document.getElementById("naverPlaceSearchDownloadBtn").addEventListener("click", handleNaverPlaceSearchDownload);
+  document.getElementById("naverPlaceSearchClearBtn").addEventListener("click", handleNaverPlaceSearchClear);
   document.getElementById("placeReviewPhotosDownloadBtn").addEventListener("click", handlePlaceReviewPhotosDownload);
   document.getElementById("imageCollectFindBtn").addEventListener("click", handleImageCollectFind);
   document.getElementById("imageCollectStartBtn").addEventListener("click", handleImageCollectStart);

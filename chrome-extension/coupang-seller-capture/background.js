@@ -1658,6 +1658,244 @@ async function startMetaCollect(tabId, siteLabel, categories) {
   return { ok: true };
 }
 
+// ---------- 네이버 지도 검색결과 목록 수집 (베타) ----------
+// map.naver.com 에서 키워드로 검색한 결과 "목록"(예: "법률사무소" 검색 시 왼쪽에 쭉 나오는 업체들)을
+// 끝까지 스크롤하며 하나씩 열어, 상호명·평점·리뷰수·전화번호·홈페이지·인스타그램/블로그/페이스북
+// 링크를 모은다. 네이버 지도는 목록과 상세정보가 서로 다른 iframe 에 떠 있는 구조라, 정확한
+// iframe id/클래스명을 하드코딩하는 대신: "/place/숫자" 링크가 여럿 있는 프레임 = 목록,
+// 인스타그램/블로그/페이스북 링크나 "예약·길찾기·리뷰" 같은 텍스트가 있는 프레임 = 상세정보,
+// 식으로 매번 다시 찾는다 — 네이버가 클래스명(빌드마다 바뀌는 해시형)을 바꿔도 비교적 안 깨지지만,
+// 실제 화면에서 검증되지 않은 베타 기능이라 못 찾는 필드가 있을 수 있다(README 참고).
+let naverPlaceSearchRunning = false;
+let naverPlaceSearchStop = false;
+const NAVER_PLACE_SEARCH_MAX = 300;
+const NAVER_PLACE_SEARCH_STABLE_LIMIT = 4; // 스크롤해도 새 항목이 이만큼 연속으로 안 늘면 끝으로 간주
+
+async function getNaverPlaceSearchStatus() {
+  const { naverPlaceSearchStatus } = await chrome.storage.local.get("naverPlaceSearchStatus");
+  return naverPlaceSearchStatus || { running: false, collected: 0, error: "" };
+}
+
+async function setNaverPlaceSearchStatus(patch) {
+  const current = await getNaverPlaceSearchStatus();
+  await chrome.storage.local.set({ naverPlaceSearchStatus: { ...current, ...patch } });
+}
+
+async function appendNaverPlaceSearchResults(rows) {
+  const { naverPlaceSearchResults } = await chrome.storage.local.get("naverPlaceSearchResults");
+  const list = Array.isArray(naverPlaceSearchResults) ? naverPlaceSearchResults : [];
+  const seen = new Set(list.map((r) => r.placeId));
+  let added = 0;
+  rows.forEach((r) => {
+    if (seen.has(r.placeId)) return;
+    seen.add(r.placeId);
+    list.push(r);
+    added++;
+  });
+  await chrome.storage.local.set({ naverPlaceSearchResults: list });
+  return added;
+}
+
+// 모든 프레임에서 "/place/숫자" 링크를 찾아, 가장 많이 가진 프레임을 "목록 프레임"으로 본다.
+async function scanPlaceListFrames(tabId) {
+  let results;
+  try {
+    results = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => {
+        const seen = new Set();
+        const ids = [];
+        document.querySelectorAll('a[href*="/place/"]').forEach((a) => {
+          const m = (a.getAttribute("href") || "").match(/\/place\/(\d+)/);
+          if (!m || seen.has(m[1])) return;
+          seen.add(m[1]);
+          ids.push(m[1]);
+        });
+        return ids;
+      },
+    });
+  } catch (err) {
+    return null;
+  }
+  let best = null;
+  for (const r of results) {
+    if (Array.isArray(r.result) && (!best || r.result.length > best.ids.length)) {
+      best = { frameId: r.frameId, ids: r.result };
+    }
+  }
+  return best && best.ids.length ? best : null;
+}
+
+async function scrollPlaceListFrame(tabId, frameId) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [frameId] },
+      func: () => {
+        // 목록은 보통 자체 스크롤 영역(div)을 쓰므로, 문서 전체가 아니라
+        // "가장 많이 스크롤되는 요소"를 찾아 그 안을 끝까지 내린다.
+        let best = null;
+        let bestScrollable = 0;
+        document.querySelectorAll("*").forEach((el) => {
+          const canScroll = el.scrollHeight - el.clientHeight;
+          if (canScroll > bestScrollable && el.scrollHeight > 200) {
+            bestScrollable = canScroll;
+            best = el;
+          }
+        });
+        const target = best || document.scrollingElement || document.documentElement;
+        target.scrollTop = target.scrollHeight;
+      },
+    });
+  } catch (err) {
+    // 스크롤 실패해도 계속 진행 (이미 다 불러온 상태일 수 있음)
+  }
+}
+
+async function clickPlaceInListFrame(tabId, frameId, placeId) {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [frameId] },
+      func: (pid) => {
+        const a = Array.from(document.querySelectorAll('a[href*="/place/"]')).find((x) =>
+          (x.getAttribute("href") || "").includes("/place/" + pid)
+        );
+        if (!a) return false;
+        a.scrollIntoView({ block: "center" });
+        a.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
+        return true;
+      },
+      args: [placeId],
+    });
+    return !!(results && results[0] && results[0].result);
+  } catch (err) {
+    return false;
+  }
+}
+
+// 클릭 후 모든 프레임을 다시 뒤져, "상세정보처럼 보이는" 프레임 하나를 찾아 정보를 읽어온다.
+async function extractPlaceDetailAnyFrame(tabId) {
+  let results;
+  try {
+    results = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => {
+        const bodyText = document.body ? document.body.innerText : "";
+        const hasSocial = document.querySelector(
+          'a[href*="instagram.com"], a[href*="facebook.com"], a[href*="blog.naver.com"]'
+        );
+        const looksLikeDetail = !!hasSocial || /예약|길찾기|영업시간|리뷰\s*\d/.test(bodyText);
+        if (!looksLikeDetail) return null;
+
+        const pick = (sel) => {
+          const e = document.querySelector(sel);
+          return e ? e.getAttribute("href") || "" : "";
+        };
+        const instagram = pick('a[href*="instagram.com"]');
+        const blog = pick('a[href*="blog.naver.com"]');
+        const facebook = pick('a[href*="facebook.com"]');
+        const phoneEl = document.querySelector('a[href^="tel:"]');
+        const phone = phoneEl ? (phoneEl.getAttribute("href") || "").replace(/^tel:/, "") : "";
+
+        const SOCIAL_HOSTS = [
+          "instagram.com",
+          "facebook.com",
+          "blog.naver.com",
+          "map.naver.com",
+          "booking.naver.com",
+          "smartstore.naver.com",
+          "search.naver.com",
+          "pstatic.net",
+        ];
+        let website = "";
+        document.querySelectorAll('a[href^="http"]').forEach((a) => {
+          if (website) return;
+          const href = a.getAttribute("href") || "";
+          if (SOCIAL_HOSTS.some((h) => href.includes(h))) return;
+          website = href;
+        });
+
+        const titleEl = document.querySelector("h1, h2");
+        const name = (titleEl && titleEl.textContent.trim()) || (document.title || "").split(":")[0].trim();
+        const ratingMatch = bodyText.match(/(\d\.\d{1,2})\s*(?:점)?/);
+        const reviewMatch = bodyText.match(/리뷰\s*([\d,]+)/);
+
+        return {
+          name,
+          rating: ratingMatch ? ratingMatch[1] : "",
+          reviewCount: reviewMatch ? reviewMatch[1].replace(/,/g, "") : "",
+          phone,
+          website,
+          instagram,
+          blog,
+          facebook,
+          rawText: bodyText.replace(/\n{2,}/g, "\n").slice(0, 2000),
+          url: location.href,
+        };
+      },
+    });
+  } catch (err) {
+    return null;
+  }
+  for (const r of results) {
+    if (r.result) return r.result;
+  }
+  return null;
+}
+
+async function startNaverPlaceSearchCollection(tabId) {
+  if (naverPlaceSearchRunning) return { ok: false, reason: "already_running" };
+  naverPlaceSearchRunning = true;
+  naverPlaceSearchStop = false;
+  await setNaverPlaceSearchStatus({ running: true, collected: 0, error: "" });
+
+  const list = await scanPlaceListFrames(tabId);
+  if (!list) {
+    naverPlaceSearchRunning = false;
+    await setNaverPlaceSearchStatus({ running: false, error: "no_list" });
+    return { ok: false, reason: "no_list" };
+  }
+
+  const doneIds = new Set();
+  let stableRounds = 0;
+
+  while (doneIds.size < NAVER_PLACE_SEARCH_MAX && stableRounds < NAVER_PLACE_SEARCH_STABLE_LIMIT) {
+    if (naverPlaceSearchStop) break;
+
+    const probe = await scanPlaceListFrames(tabId);
+    const ids = (probe && probe.ids) || [];
+    const newIds = ids.filter((id) => !doneIds.has(id));
+
+    if (newIds.length === 0) {
+      await scrollPlaceListFrame(tabId, list.frameId);
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      stableRounds++;
+      continue;
+    }
+    stableRounds = 0;
+
+    for (const id of newIds) {
+      if (naverPlaceSearchStop || doneIds.size >= NAVER_PLACE_SEARCH_MAX) break;
+      const clicked = await clickPlaceInListFrame(tabId, list.frameId, id);
+      doneIds.add(id);
+      if (clicked) {
+        await new Promise((resolve) => setTimeout(resolve, 700));
+        const info = await extractPlaceDetailAnyFrame(tabId);
+        if (info) await appendNaverPlaceSearchResults([{ placeId: id, ...info }]);
+      }
+      await setNaverPlaceSearchStatus({ collected: doneIds.size });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+
+    if (naverPlaceSearchStop) break;
+    await scrollPlaceListFrame(tabId, list.frameId);
+    await new Promise((resolve) => setTimeout(resolve, 700));
+  }
+
+  naverPlaceSearchRunning = false;
+  await setNaverPlaceSearchStatus({ running: false, error: naverPlaceSearchStop ? "cancelled" : "" });
+  return { ok: true };
+}
+
 async function startPlacePhotoDownload(reviews) {
   if (placePhotoDownloadRunning) return { ok: false, reason: "already_running" };
 
@@ -2827,6 +3065,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     getMetaCollectStatus().then(sendResponse);
     return true;
   }
+  if (message && message.type === "START_NAVER_PLACE_SEARCH" && typeof message.tabId === "number") {
+    startNaverPlaceSearchCollection(message.tabId).then(sendResponse);
+    return true;
+  }
+  if (message && message.type === "STOP_NAVER_PLACE_SEARCH") {
+    naverPlaceSearchStop = true;
+    sendResponse({ ok: true });
+    return true;
+  }
+  if (message && message.type === "GET_NAVER_PLACE_SEARCH_STATUS") {
+    getNaverPlaceSearchStatus().then(sendResponse);
+    return true;
+  }
   if (message && message.type === "START_MAIL_AUTOSEND" && Array.isArray(message.queue)) {
     startMailAutosend(message.queue, message.countdownSeconds, message.perHour, message.sheetUrl, message.dailyLimit).then(
       sendResponse
@@ -2939,6 +3190,10 @@ chrome.commands.onCommand.addListener(async (command) => {
   const metaCollectStatus = await getMetaCollectStatus();
   if (metaCollectStatus.running && !metaCollectRunning) {
     await setMetaCollectStatus({ running: false, error: "interrupted" });
+  }
+  const naverPlaceSearchStatus = await getNaverPlaceSearchStatus();
+  if (naverPlaceSearchStatus.running && !naverPlaceSearchRunning) {
+    await setNaverPlaceSearchStatus({ running: false, error: "interrupted" });
   }
   // Unlike the two above, an active repeat cycle isn't marked
   // "interrupted" here — its REPEAT_CYCLE_ALARM_NAME alarm survives this
