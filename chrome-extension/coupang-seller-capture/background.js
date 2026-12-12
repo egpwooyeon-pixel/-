@@ -1459,19 +1459,52 @@ async function triggerLazyLoad(tabId) {
   }
 }
 
+// "위·아래는 나오는데 중간은 통째로 빈" 증상이 content-visibility 등을 고쳐도 한 치의 변화 없이
+// 똑같이 반복돼서, 원인을 페이지 쪽(content-visibility, 지연 로딩, 애니메이션)이 아니라 캡처
+// 방식 자체(CDP의 captureBeyondViewport — 화면보다 훨씬 큰 영역을 가상으로 늘려서 한 번에
+// 캡처하는 기능)로 다시 의심하게 됐다. 이 기능은 아주 긴 페이지에서 중간 영역이 비거나 깨지는
+// 알려진 한계가 있다(다른 전체 페이지 캡처 도구들에서도 보고됨). 그래서 아예 다른 방식으로
+// 바꾼다: 사람이 직접 스크롤하면서 한 화면씩 캡처하는 것과 똑같이, 실제로 스크롤 위치를 옮겨가며
+// "지금 화면에 보이는 부분만" 한 장씩 찍고, 마지막에 캔버스에 이어 붙여 한 장으로 합친다. 화면에
+// 실제로 그려진 것만 찍으므로, "렌더링이 됐는지 안 됐는지"를 더 이상 추측할 필요가 없다.
+// (처음엔 chrome.tabs.captureVisibleTab 으로 찍으려 했는데, 이 API는 host_permissions 에 없는
+// 임의 사이트에서는 "사용자가 방금 툴바를 눌러 활성화한 탭"에만 쓸 수 있어 — 확장프로그램이
+// 스스로 연 이 캡처용 탭에는 못 쓴다. 대신 이미 debugger 권한이 있으니 CDP 의
+// Page.captureScreenshot 을 clip 없이(=지금 화면에 보이는 부분만) 매 스크롤 위치마다 호출한다.)
 async function captureFullPage(tabId) {
+  const [metricsResult] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: () => ({
+      total: Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement.scrollHeight),
+      viewport: window.innerHeight,
+      width: window.innerWidth,
+    }),
+  });
+  const { total, viewport, width } = metricsResult.result;
+  if (!total || !viewport) throw new Error("no_metrics");
+
   await chrome.debugger.attach({ tabId }, "1.3");
+  const segments = [];
   try {
-    const metrics = await chrome.debugger.sendCommand({ tabId }, "Page.getLayoutMetrics");
-    const size = metrics.cssContentSize || metrics.contentSize;
-    const width = Math.ceil(size.width);
-    const height = Math.ceil(size.height);
-    const result = await chrome.debugger.sendCommand({ tabId }, "Page.captureScreenshot", {
-      format: "png",
-      captureBeyondViewport: true,
-      clip: { x: 0, y: 0, width, height, scale: 1 },
-    });
-    return result.data; // base64 PNG
+    let y = 0;
+    let guard = 0;
+    while (y < total && guard < 60) {
+      guard++;
+      const [scrollResult] = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: (yy) => {
+          window.scrollTo(0, yy);
+          return window.scrollY;
+        },
+        args: [y],
+      });
+      const actualY = scrollResult.result;
+      await new Promise((resolve) => setTimeout(resolve, 350)); // 스크롤 직후 페인트 안정화 대기
+      const shot = await chrome.debugger.sendCommand({ tabId }, "Page.captureScreenshot", { format: "png" });
+      segments.push({ y: actualY, dataUrl: `data:image/png;base64,${shot.data}` });
+      if (actualY + viewport >= total) break; // 이미 맨 아래까지 찍었으면 끝
+      y += viewport;
+    }
   } finally {
     try {
       await chrome.debugger.detach({ tabId });
@@ -1479,6 +1512,29 @@ async function captureFullPage(tabId) {
       // 이미 떨어져 있으면 무시
     }
   }
+
+  const [stitched] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: async (segs, totalWidth, totalHeight) => {
+      const dpr = window.devicePixelRatio || 1;
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(totalWidth * dpr);
+      canvas.height = Math.round(totalHeight * dpr);
+      const ctx = canvas.getContext("2d");
+      for (const seg of segs) {
+        const img = await new Promise((resolve, reject) => {
+          const im = new Image();
+          im.onload = () => resolve(im);
+          im.onerror = reject;
+          im.src = seg.dataUrl;
+        });
+        ctx.drawImage(img, 0, Math.round(seg.y * dpr));
+      }
+      return canvas.toDataURL("image/png").split(",")[1]; // base64 부분만
+    },
+    args: [segments, width, total],
+  });
+  return stitched.result; // base64 PNG
 }
 
 async function startSiteCapture(siteLabel, categories) {
@@ -1511,7 +1567,9 @@ async function startSiteCapture(siteLabel, categories) {
       // 수집 기능과 같은 방식으로 포커스 없는 작은 창에서 열고, CDP로 한 번 더 "백그라운드
       // 취급하지 말라"고 지시한다.
       if (!captureWinRef.tabId) {
-        const w = await openUnfocusedWindow(cat.url);
+        // 일반적인 데스크톱 화면 너비로 열어야 실제로 보던 것과 같은 레이아웃으로 캡처된다
+        // (기본값 420px 는 모바일 폭이라, 이 용도로는 너무 좁다).
+        const w = await openUnfocusedWindow(cat.url, 1440, 900);
         captureWinRef.windowId = w.windowId;
         captureWinRef.tabId = w.tabId;
       } else {
@@ -1937,8 +1995,8 @@ async function extractPlaceDetailAnyFrame(tabId) {
 // 미룰 수 있다. active:true 로 열면 사용자 작업을 계속 가로채게 되니, 대신 "그 탭만 보면
 // 화면에 보이는(visible) 상태지만, 사용자 창은 그대로 두는" 별도의 작고 포커스 안 주는
 // 창(window)에 열어서 — 페이지 입장에선 평소와 똑같이 보이게 한다.
-async function openUnfocusedWindow(url) {
-  const win = await chrome.windows.create({ url, focused: false, type: "popup", width: 420, height: 320, left: 0, top: 0 });
+async function openUnfocusedWindow(url, width = 420, height = 320) {
+  const win = await chrome.windows.create({ url, focused: false, type: "popup", width, height, left: 0, top: 0 });
   const tab = win && Array.isArray(win.tabs) ? win.tabs[0] : null;
   return { windowId: win ? win.id : null, tabId: tab ? tab.id : null };
 }
