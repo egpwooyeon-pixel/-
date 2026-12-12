@@ -1378,6 +1378,28 @@ function waitForTabComplete(tabId, timeoutMs = 20000) {
   });
 }
 
+// 스크롤로 섹션이 "드러나는"(reveal) 애니메이션을 쓰는 페이지는, 스크롤을 해서 요소가 화면에
+// 들어와도 실제로 다 보이기까지 트랜지션 시간(보통 0.3~1초)이 더 걸린다 — 그 시간만큼 기다리는
+// 대신, 모든 트랜지션·애니메이션 길이를 사실상 0으로 강제해서 "끝난 상태"가 즉시 적용되게 한다
+// (스크린샷 자동화 도구들이 흔히 쓰는 방식). 실제 스크롤 위치에 반응하는 로직(IntersectionObserver
+// 등) 자체는 그대로 작동하고, 그 반응이 눈에 보이기까지 걸리는 "시간"만 없앤다.
+async function disableAnimationsForCapture(tabId) {
+  try {
+    await chrome.scripting.insertCSS({
+      target: { tabId },
+      css: `*, *::before, *::after {
+        animation-duration: 0.001s !important;
+        animation-delay: 0s !important;
+        transition-duration: 0.001s !important;
+        transition-delay: 0s !important;
+        scroll-behavior: auto !important;
+      }`,
+    });
+  } catch (err) {
+    // 실패해도 캡처 자체는 계속 시도
+  }
+}
+
 async function triggerLazyLoad(tabId) {
   // 스크롤해야만 나오는 화면(지연 로딩, 스크롤 reveal 애니메이션, 무한스크롤 추가 로딩) 대비:
   // 끝까지 천천히 내리면서 구간마다 충분히 기다리고, 그 사이 페이지 길이가 더 늘어났으면
@@ -1394,10 +1416,10 @@ async function triggerLazyLoad(tabId) {
           const step = Math.max(300, Math.floor(window.innerHeight * 0.7) || 300);
           for (let y = 0; y < height; y += step) {
             window.scrollTo(0, y);
-            await sleep(350); // 구간마다 이미지/애니메이션이 실제로 뜰 시간을 줌
+            await sleep(500); // 구간마다 이미지/애니메이션이 실제로 뜰 시간을 줌
           }
           window.scrollTo(0, document.body.scrollHeight);
-          await sleep(700); // 맨 아래에서 한 번 더 대기 — "스크롤해야만 나오는" 마지막 구간 대비
+          await sleep(1200); // 맨 아래에서 한 번 더 대기 — "스크롤해야만 나오는" 마지막 구간 대비
           const newHeight = document.body ? document.body.scrollHeight : 0;
           if (newHeight <= lastHeight) break; // 더 이상 안 늘어나면 끝
           lastHeight = newHeight;
@@ -1472,6 +1494,7 @@ async function startSiteCapture(siteLabel, categories) {
       await waitForTabComplete(captureWinRef.tabId);
       await forceTabActive(captureWinRef.tabId);
       await new Promise((resolve) => setTimeout(resolve, 1000)); // 페이지 안정화 대기
+      await disableAnimationsForCapture(captureWinRef.tabId);
       await triggerLazyLoad(captureWinRef.tabId);
 
       try {
