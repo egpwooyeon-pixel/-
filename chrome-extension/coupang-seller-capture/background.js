@@ -1658,22 +1658,37 @@ async function startMetaCollect(tabId, siteLabel, categories) {
   return { ok: true };
 }
 
-// ---------- 네이버 지도 검색결과 목록 수집 (베타) ----------
-// map.naver.com 에서 키워드로 검색한 결과 "목록"(예: "법률사무소" 검색 시 왼쪽에 쭉 나오는 업체들)을
-// 끝까지 스크롤하며 하나씩 열어, 상호명·평점·리뷰수·전화번호·홈페이지·인스타그램/블로그/페이스북
-// 링크를 모은다. 네이버 지도는 목록과 상세정보가 서로 다른 iframe 에 떠 있는 구조라, 정확한
-// iframe id/클래스명을 하드코딩하는 대신: "/place/숫자" 링크가 여럿 있는 프레임 = 목록,
-// 인스타그램/블로그/페이스북 링크나 "예약·길찾기·리뷰" 같은 텍스트가 있는 프레임 = 상세정보,
-// 식으로 매번 다시 찾는다 — 네이버가 클래스명(빌드마다 바뀌는 해시형)을 바꿔도 비교적 안 깨지지만,
-// 실제 화면에서 검증되지 않은 베타 기능이라 못 찾는 필드가 있을 수 있다(README 참고).
+// ---------- 네이버 지도 검색결과 인스타그램 수집 (베타) ----------
+// 키워드를 여러 개 주면, 하나씩 네이버 지도에서 검색해 왼쪽 목록을 끝까지 스크롤하며(키워드당
+// 최대 300곳) 업체마다 상호명·인스타그램 계정을 모은다. 전용 백그라운드 탭 2개(목록용 1개 +
+// 상세정보 열람용 1개)를 써서 사용자가 보던 탭은 전혀 건드리지 않고, 끝나면 둘 다 닫는다.
+//
+// 목록 항목의 실제 마크업(사용자가 보내준 실제 <li> outerHTML, 2026-12 확인)을 보면 모든 링크가
+// href="#" 라 href 로는 업체를 구분할 수 없고, 대신 data-nlog-params="{...,"place_id":"123",...}"
+// 속성에 업체ID가 들어있다(사진/주소/출발·도착 버튼 등 항목 안 여러 요소가 같은 place_id 를
+// 공유) — 그래서 "/place/숫자" href 를 찾던 이전 버전은 사실상 아무것도 못 찾고 있었다.
+// 이제 각 업체를 클릭해서 여는 대신, place_id 로 바로 상세정보 URL(map.naver.com/p/entry/place/<id>)
+// 을 만들어 상세용 탭에서 직접 열기 때문에 — "목록의 어느 요소가 진짜 클릭 가능한지" 자체를
+// 더 이상 알 필요가 없다. 업체를 열 때마다 직전 탭에 남아있던 탭("리뷰"/"사진" 등)이 아니라
+// 인스타그램 링크가 있는 "홈" 탭을 명시적으로 클릭한 뒤 읽는다.
 let naverPlaceSearchRunning = false;
 let naverPlaceSearchStop = false;
-const NAVER_PLACE_SEARCH_MAX = 300;
-const NAVER_PLACE_SEARCH_STABLE_LIMIT = 4; // 스크롤해도 새 항목이 이만큼 연속으로 안 늘면 끝으로 간주
+const NAVER_PLACE_SEARCH_MAX_PER_KEYWORD = 300; // 키워드 1개당 최대 수집 개수
+const NAVER_PLACE_SEARCH_MAX_KEYWORDS = 30; // 한 번에 처리할 키워드 최대 개수
+const NAVER_PLACE_SEARCH_STABLE_LIMIT = 4; // 스크롤해도 새 항목이 이만큼 연속으로 안 늘면 그 키워드는 끝으로 간주
 
 async function getNaverPlaceSearchStatus() {
   const { naverPlaceSearchStatus } = await chrome.storage.local.get("naverPlaceSearchStatus");
-  return naverPlaceSearchStatus || { running: false, collected: 0, error: "" };
+  return (
+    naverPlaceSearchStatus || {
+      running: false,
+      collected: 0,
+      keywordDone: 0,
+      keywordTotal: 0,
+      currentKeyword: "",
+      error: "",
+    }
+  );
 }
 
 async function setNaverPlaceSearchStatus(patch) {
@@ -1681,6 +1696,8 @@ async function setNaverPlaceSearchStatus(patch) {
   await chrome.storage.local.set({ naverPlaceSearchStatus: { ...current, ...patch } });
 }
 
+// place_id 기준으로 "지금까지 쌓인 전체 결과" 안에서 중복을 걸러낸다 — 여러 키워드에 같은
+// 업체가 겹쳐 나와도(예: "강남 법률사무소"와 "강남역 변호사"), 한 번만 저장된다.
 async function appendNaverPlaceSearchResults(rows) {
   const { naverPlaceSearchResults } = await chrome.storage.local.get("naverPlaceSearchResults");
   const list = Array.isArray(naverPlaceSearchResults) ? naverPlaceSearchResults : [];
@@ -1696,7 +1713,7 @@ async function appendNaverPlaceSearchResults(rows) {
   return added;
 }
 
-// 모든 프레임에서 "/place/숫자" 링크를 찾아, 가장 많이 가진 프레임을 "목록 프레임"으로 본다.
+// 모든 프레임에서 data-nlog-params 안의 place_id 를 찾아, 가장 많이 가진 프레임을 "목록 프레임"으로 본다.
 async function scanPlaceListFrames(tabId) {
   let results;
   try {
@@ -1705,8 +1722,9 @@ async function scanPlaceListFrames(tabId) {
       func: () => {
         const seen = new Set();
         const ids = [];
-        document.querySelectorAll('a[href*="/place/"]').forEach((a) => {
-          const m = (a.getAttribute("href") || "").match(/\/place\/(\d+)/);
+        document.querySelectorAll("[data-nlog-params]").forEach((el) => {
+          const raw = el.getAttribute("data-nlog-params") || "";
+          const m = raw.match(/"place_id":"(\d+)"/);
           if (!m || seen.has(m[1])) return;
           seen.add(m[1]);
           ids.push(m[1]);
@@ -1733,8 +1751,8 @@ async function scrollPlaceListFrame(tabId, frameId) {
       func: () => {
         // "문서 전체에서 가장 스크롤 가능한 요소를 찾는" 방식은 목록과 무관한 엉뚱한
         // 요소(지도 타일, 숨겨진 영역 등)를 집어서 실제로는 목록이 안 내려가는 문제가
-        // 있었다. 대신 실제 목록 항목(업체 링크)에서 시작해 조상 쪽으로 올라가며
-        // "스크롤되는 조상"을 찾는다 — 구글 리뷰 자동 스크롤에 이미 쓰는 것과 같은 방식.
+        // 있었다. 대신 실제 목록 항목(data-nlog-params 가 붙은 요소)에서 시작해 조상
+        // 쪽으로 올라가며 "스크롤되는 조상"을 찾는다 — 구글 리뷰 자동 스크롤과 같은 방식.
         const findScrollableAncestor = (el) => {
           let node = el ? el.parentElement : null;
           while (node && node !== document.body && node !== document.documentElement) {
@@ -1744,9 +1762,9 @@ async function scrollPlaceListFrame(tabId, frameId) {
           }
           return null;
         };
-        const links = document.querySelectorAll('a[href*="/place/"]');
-        const lastLink = links[links.length - 1];
-        const container = lastLink ? findScrollableAncestor(lastLink) : null;
+        const items = document.querySelectorAll("[data-nlog-params]");
+        const last = items[items.length - 1];
+        const container = last ? findScrollableAncestor(last) : null;
         const target = container || document.scrollingElement || document.documentElement;
         target.scrollTop = target.scrollHeight;
       },
@@ -1756,28 +1774,7 @@ async function scrollPlaceListFrame(tabId, frameId) {
   }
 }
 
-async function clickPlaceInListFrame(tabId, frameId, placeId) {
-  try {
-    const results = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [frameId] },
-      func: (pid) => {
-        const a = Array.from(document.querySelectorAll('a[href*="/place/"]')).find((x) =>
-          (x.getAttribute("href") || "").includes("/place/" + pid)
-        );
-        if (!a) return false;
-        a.scrollIntoView({ block: "center" });
-        a.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
-        return true;
-      },
-      args: [placeId],
-    });
-    return !!(results && results[0] && results[0].result);
-  } catch (err) {
-    return false;
-  }
-}
-
-// 클릭 후 모든 프레임을 다시 뒤져, "상세정보처럼 보이는" 프레임 하나를 찾아 정보를 읽어온다.
+// 모든 프레임을 뒤져, "상세정보처럼 보이는" 프레임 하나를 찾아 정보를 읽어온다.
 async function extractPlaceDetailAnyFrame(tabId) {
   let results;
   try {
@@ -1832,31 +1829,22 @@ async function extractPlaceDetailAnyFrame(tabId) {
   return null;
 }
 
-async function startNaverPlaceSearchCollection(tabId) {
-  if (naverPlaceSearchRunning) return { ok: false, reason: "already_running" };
-  naverPlaceSearchRunning = true;
-  naverPlaceSearchStop = false;
-  await setNaverPlaceSearchStatus({ running: true, collected: 0, error: "" });
-
-  const list = await scanPlaceListFrames(tabId);
-  if (!list) {
-    naverPlaceSearchRunning = false;
-    await setNaverPlaceSearchStatus({ running: false, error: "no_list" });
-    return { ok: false, reason: "no_list" };
-  }
-
+// 키워드 하나에 대해: listTabId 의 목록을 끝까지 스크롤하며 place_id 를 모으고,
+// 새로 찾은 업체마다 detailTabRef.id 탭을 그 업체의 상세정보 URL로 옮겨서 읽는다.
+// (상세용 탭은 매번 새로 열지 않고 하나를 계속 재사용 — chrome.tabs.update 로 주소만 바꿈)
+async function collectForKeyword(listTabId, detailTabRef, keyword) {
   const doneIds = new Set();
   let stableRounds = 0;
 
-  while (doneIds.size < NAVER_PLACE_SEARCH_MAX && stableRounds < NAVER_PLACE_SEARCH_STABLE_LIMIT) {
+  while (doneIds.size < NAVER_PLACE_SEARCH_MAX_PER_KEYWORD && stableRounds < NAVER_PLACE_SEARCH_STABLE_LIMIT) {
     if (naverPlaceSearchStop) break;
 
-    const probe = await scanPlaceListFrames(tabId);
+    const probe = await scanPlaceListFrames(listTabId);
     const ids = (probe && probe.ids) || [];
     const newIds = ids.filter((id) => !doneIds.has(id));
 
     if (newIds.length === 0) {
-      await scrollPlaceListFrame(tabId, list.frameId);
+      if (probe) await scrollPlaceListFrame(listTabId, probe.frameId);
       await new Promise((resolve) => setTimeout(resolve, 900));
       stableRounds++;
       continue;
@@ -1864,25 +1852,93 @@ async function startNaverPlaceSearchCollection(tabId) {
     stableRounds = 0;
 
     for (const id of newIds) {
-      if (naverPlaceSearchStop || doneIds.size >= NAVER_PLACE_SEARCH_MAX) break;
-      const clicked = await clickPlaceInListFrame(tabId, list.frameId, id);
+      if (naverPlaceSearchStop || doneIds.size >= NAVER_PLACE_SEARCH_MAX_PER_KEYWORD) break;
       doneIds.add(id);
-      if (clicked) {
-        await new Promise((resolve) => setTimeout(resolve, 700));
-        const info = await extractPlaceDetailAnyFrame(tabId);
-        if (info) await appendNaverPlaceSearchResults([{ placeId: id, ...info }]);
+
+      const entryUrl = `https://map.naver.com/p/entry/place/${id}`;
+      if (!detailTabRef.id) {
+        const t = await chrome.tabs.create({ url: entryUrl, active: false });
+        detailTabRef.id = t.id;
+      } else {
+        await chrome.tabs.update(detailTabRef.id, { url: entryUrl });
       }
-      await setNaverPlaceSearchStatus({ collected: doneIds.size });
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await waitForTabComplete(detailTabRef.id);
+      await new Promise((resolve) => setTimeout(resolve, 900));
+
+      const info = await extractPlaceDetailAnyFrame(detailTabRef.id);
+      if (info) await appendNaverPlaceSearchResults([{ placeId: id, keyword, ...info }]);
+
+      const st = await getNaverPlaceSearchStatus();
+      await setNaverPlaceSearchStatus({ collected: (st.collected || 0) + 1 });
+      await new Promise((resolve) => setTimeout(resolve, 250));
     }
 
     if (naverPlaceSearchStop) break;
-    await scrollPlaceListFrame(tabId, list.frameId);
+    await scrollPlaceListFrame(listTabId, probe.frameId);
     await new Promise((resolve) => setTimeout(resolve, 700));
+  }
+}
+
+async function startNaverPlaceSearchCollection(keywords) {
+  if (naverPlaceSearchRunning) return { ok: false, reason: "already_running" };
+  const kws = (Array.isArray(keywords) ? keywords : [])
+    .map((k) => String(k || "").trim())
+    .filter(Boolean)
+    .slice(0, NAVER_PLACE_SEARCH_MAX_KEYWORDS);
+  if (kws.length === 0) return { ok: false, reason: "no_keywords" };
+
+  naverPlaceSearchRunning = true;
+  naverPlaceSearchStop = false;
+  await setNaverPlaceSearchStatus({
+    running: true,
+    collected: 0,
+    keywordDone: 0,
+    keywordTotal: kws.length,
+    currentKeyword: "",
+    error: "",
+  });
+
+  let listTab = null;
+  const detailTabRef = { id: null };
+
+  try {
+    for (const keyword of kws) {
+      if (naverPlaceSearchStop) break;
+      await setNaverPlaceSearchStatus({ currentKeyword: keyword });
+
+      const searchUrl = `https://map.naver.com/p/search/${encodeURIComponent(keyword)}`;
+      if (!listTab) {
+        listTab = await chrome.tabs.create({ url: searchUrl, active: false });
+      } else {
+        await chrome.tabs.update(listTab.id, { url: searchUrl });
+      }
+      await waitForTabComplete(listTab.id);
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+
+      await collectForKeyword(listTab.id, detailTabRef, keyword);
+
+      const st = await getNaverPlaceSearchStatus();
+      await setNaverPlaceSearchStatus({ keywordDone: (st.keywordDone || 0) + 1 });
+    }
+  } finally {
+    if (listTab && listTab.id) {
+      try {
+        await chrome.tabs.remove(listTab.id);
+      } catch (err) {
+        // 이미 사용자가 닫았으면 무시
+      }
+    }
+    if (detailTabRef.id) {
+      try {
+        await chrome.tabs.remove(detailTabRef.id);
+      } catch (err) {
+        // 이미 사용자가 닫았으면 무시
+      }
+    }
   }
 
   naverPlaceSearchRunning = false;
-  await setNaverPlaceSearchStatus({ running: false, error: naverPlaceSearchStop ? "cancelled" : "" });
+  await setNaverPlaceSearchStatus({ running: false, error: naverPlaceSearchStop ? "cancelled" : "", currentKeyword: "" });
   return { ok: true };
 }
 
@@ -3055,8 +3111,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     getMetaCollectStatus().then(sendResponse);
     return true;
   }
-  if (message && message.type === "START_NAVER_PLACE_SEARCH" && typeof message.tabId === "number") {
-    startNaverPlaceSearchCollection(message.tabId).then(sendResponse);
+  if (message && message.type === "START_NAVER_PLACE_SEARCH" && Array.isArray(message.keywords)) {
+    startNaverPlaceSearchCollection(message.keywords).then(sendResponse);
     return true;
   }
   if (message && message.type === "STOP_NAVER_PLACE_SEARCH") {

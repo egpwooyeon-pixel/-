@@ -356,8 +356,9 @@
 
   <hr />
   <div class="section-title">네이버 지도 검색결과 인스타그램 수집 (베타)</div>
-  <div class="section-desc">네이버 지도(map.naver.com)에서 키워드로 검색해 업체 목록이 왼쪽에 보이는 상태로 만든 뒤 사용하세요. <b>"목록 수집 시작"</b>을 누르면 목록을 끝까지 스크롤하며 하나씩 열어서 <b>상호명과 인스타그램 계정(링크·아이디)만</b> 모읍니다(한 번에 최대 300곳). 인스타그램은 네이버 플레이스에 적힌 링크만 그대로 가져오고 인스타그램 자체엔 들어가지 않습니다. 업체마다 화면을 열어 읽는 방식이라 시간이 좀 걸립니다.</div>
-  <button id="naverPlaceSearchStartBtn">목록 수집 시작</button>
+  <div class="section-desc">키워드를 한 줄에 하나씩 입력하세요(예: "강남 법률사무소", "서초 법률사무소"). <b>"수집 시작"</b>을 누르면 키워드마다 네이버 지도에서 직접 검색해, 목록을 끝까지 스크롤하며 하나씩 열어서 <b>상호명과 인스타그램 계정(링크·아이디)만</b> 모읍니다(키워드당 최대 300곳, 키워드는 최대 30개). 네이버 지도 탭을 미리 열어둘 필요 없이 백그라운드에서 전용 탭을 열어 처리하고, 같은 업체가 여러 키워드에 겹쳐 나와도 자동으로 중복 제거됩니다. 인스타그램은 네이버 플레이스에 적힌 링크만 그대로 가져오고 인스타그램 자체엔 들어가지 않습니다.</div>
+  <textarea id="naverPlaceSearchKeywords" rows="4" placeholder="강남 법률사무소&#10;서초 법률사무소&#10;송파 법률사무소"></textarea>
+  <button id="naverPlaceSearchStartBtn">수집 시작</button>
   <div class="row-buttons">
     <button id="naverPlaceSearchStopBtn">중지</button>
     <button id="naverPlaceSearchDownloadBtn">CSV 다운로드</button>

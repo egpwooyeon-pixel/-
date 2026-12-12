@@ -485,6 +485,7 @@ const PLACE_REVIEW_CSV_COLUMNS = [
 
 // --- 네이버 지도 검색결과 목록 수집 (베타) ---------------------------
 const NAVER_PLACE_SEARCH_CSV_COLUMNS = [
+  { key: "keyword", header: "검색키워드" },
   { key: "name", header: "상호명" },
   { key: "instagram", header: "인스타그램 링크" },
   { key: "instagramHandle", header: "인스타그램 아이디" },
@@ -499,27 +500,28 @@ function buildNaverPlaceSearchCsv(rows) {
 }
 
 async function handleNaverPlaceSearchStart() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || !tab.id) {
-    setStatus("현재 탭을 확인할 수 없습니다.", "error");
-    return;
-  }
-  if (!tab.url || !/map\.naver\.com/i.test(tab.url)) {
-    setStatus("네이버 지도(map.naver.com)에서 키워드로 검색한 뒤 사용해주세요.", "error");
+  const raw = document.getElementById("naverPlaceSearchKeywords").value;
+  const keywords = raw
+    .split("\n")
+    .map((k) => k.trim())
+    .filter(Boolean);
+  if (keywords.length === 0) {
+    setStatus("검색 키워드를 1개 이상 입력하세요(한 줄에 하나씩).", "error");
     return;
   }
 
   const ok = window.confirm(
-    `현재 탭의 검색결과 목록을 끝까지 스크롤하며 하나씩 열어서(최대 300곳) 상호명과 인스타그램 계정만 모읍니다.\n` +
+    `키워드 ${keywords.length}개를 하나씩 네이버 지도에서 검색해, 각 검색결과 목록을 끝까지 스크롤하며(키워드당 최대 300곳)\n` +
+      `상호명과 인스타그램 계정만 모읍니다. 백그라운드 전용 탭에서 처리되며, 지금 보고 있는 탭은 건드리지 않습니다.\n` +
       `인스타그램은 네이버 플레이스에 적힌 링크/아이디만 가져오고, 인스타그램 자체에는 들어가지 않습니다.\n` +
-      `업체 수가 많으면 꽤 오래 걸릴 수 있고, 아직 실제 화면에서 충분히 검증되지 않은 베타 기능입니다.\n시작할까요?`
+      `업체·키워드 수가 많으면 꽤 오래 걸릴 수 있고, 아직 실제 화면에서 충분히 검증되지 않은 베타 기능입니다.\n시작할까요?`
   );
   if (!ok) return;
 
-  const response = await chrome.runtime.sendMessage({ type: "START_NAVER_PLACE_SEARCH", tabId: tab.id });
+  const response = await chrome.runtime.sendMessage({ type: "START_NAVER_PLACE_SEARCH", keywords });
   if (response && response.ok === false) {
     if (response.reason === "already_running") setStatus("이미 목록 수집이 진행 중입니다.", "error");
-    else if (response.reason === "no_list") setStatus("검색결과 목록을 찾지 못했습니다. 키워드로 검색한 상태인지 확인해주세요.", "error");
+    else if (response.reason === "no_keywords") setStatus("검색 키워드를 1개 이상 입력하세요.", "error");
     else setStatus("목록 수집을 시작하지 못했습니다.", "error");
     return;
   }
@@ -572,15 +574,15 @@ async function renderNaverPlaceSearchStatus() {
     return;
   }
   if (status.running) {
-    el.innerHTML = `목록 수집 중 — <b>${status.collected}</b>곳 처리함`;
-  } else if (status.error === "no_list") {
-    el.textContent = "검색결과 목록을 찾지 못했습니다. 키워드로 검색한 상태인지 확인해주세요.";
+    el.innerHTML = `키워드 <b>${status.keywordDone}</b> / ${status.keywordTotal} 처리 중${
+      status.currentKeyword ? ` ("${status.currentKeyword}")` : ""
+    } — 총 <b>${status.collected}</b>곳 처리함`;
   } else if (status.error === "cancelled") {
-    el.textContent = `중지됨 (${status.collected}곳까지 처리함)`;
+    el.textContent = `중지됨 (키워드 ${status.keywordDone}/${status.keywordTotal}, 총 ${status.collected}곳까지 처리함)`;
   } else if (status.error === "interrupted") {
-    el.textContent = `크롬이 확장프로그램을 잠시 재시작해 중단됐습니다 (${status.collected}곳까지 처리함). 필요하면 다시 시작해주세요.`;
+    el.textContent = `크롬이 확장프로그램을 잠시 재시작해 중단됐습니다 (총 ${status.collected}곳까지 처리함). 필요하면 다시 시작해주세요.`;
   } else {
-    el.textContent = `목록 수집 완료: ${status.collected}곳 처리함`;
+    el.textContent = `목록 수집 완료: 키워드 ${status.keywordTotal}개, 총 ${status.collected}곳 처리함`;
   }
 }
 
