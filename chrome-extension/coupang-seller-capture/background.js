@@ -1775,6 +1775,37 @@ async function scrollPlaceListFrame(tabId, frameId) {
 }
 
 // 모든 프레임을 뒤져, "상세정보처럼 보이는" 프레임 하나를 찾아 정보를 읽어온다.
+// map.naver.com/p/entry/place/<id> 를 새로 열면, 브라우저의 "로딩 완료"(waitForTabComplete)는
+// 금방 와도 실제 업체 이름·링크 같은 내용은 그 뒤에 한 번 더(클라이언트 쪽 API 호출로) 채워진다.
+// 고정 시간만 기다리면 느린 경우엔 내용이 비어있는 채로 읽혀서(실제로 "상호명"이 전부
+// 페이지 기본 제목인 "네이버지도"로만 찍히는 문제가 있었다), 실제로 제목·링크가 나타날 때까지
+// 짧은 간격으로 반복 확인한다.
+async function waitForPlaceDetailReady(tabId, timeoutMs = 7000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    let results;
+    try {
+      results = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: () => {
+          const titleEl = document.querySelector("h1, h2");
+          const hasName = !!titleEl && titleEl.textContent.trim().length > 0;
+          const bodyText = document.body ? document.body.innerText : "";
+          const hasSignal =
+            !!document.querySelector('a[href*="instagram.com"], a[href*="facebook.com"], a[href*="blog.naver.com"]') ||
+            /예약|길찾기|영업시간/.test(bodyText);
+          return hasName && hasSignal;
+        },
+      });
+    } catch (err) {
+      results = [];
+    }
+    if (results.some((r) => r.result)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+  return false;
+}
+
 async function extractPlaceDetailAnyFrame(tabId) {
   let results;
   try {
@@ -1863,7 +1894,8 @@ async function collectForKeyword(listTabId, detailTabRef, keyword) {
         await chrome.tabs.update(detailTabRef.id, { url: entryUrl });
       }
       await waitForTabComplete(detailTabRef.id);
-      await new Promise((resolve) => setTimeout(resolve, 900));
+      await waitForPlaceDetailReady(detailTabRef.id);
+      await new Promise((resolve) => setTimeout(resolve, 300)); // 내용이 막 나타난 직후의 짧은 추가 렌더링 대비
 
       const info = await extractPlaceDetailAnyFrame(detailTabRef.id);
       if (info) await appendNaverPlaceSearchResults([{ placeId: id, keyword, ...info }]);
