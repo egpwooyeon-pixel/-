@@ -1353,7 +1353,7 @@ const SITE_CAPTURE_MAX_CATEGORIES = 40;
 
 async function getSiteCaptureStatus() {
   const { siteCaptureStatus } = await chrome.storage.local.get("siteCaptureStatus");
-  return siteCaptureStatus || { running: false, catTotal: 0, catDone: 0, failed: 0, currentCategory: "", error: "" };
+  return siteCaptureStatus || { running: false, catTotal: 0, catDone: 0, failed: 0, currentCategory: "", error: "", lastError: "" };
 }
 
 async function setSiteCaptureStatus(patch) {
@@ -1550,6 +1550,7 @@ async function startSiteCapture(siteLabel, categories) {
     failed: 0,
     currentCategory: "",
     error: "",
+    lastError: "",
   });
 
   const siteFolder = sanitizeForFilename(siteLabel) || "사이트";
@@ -1587,7 +1588,9 @@ async function startSiteCapture(siteLabel, categories) {
         const filename = `모든카테고리 전체캡처/${siteFolder}/${catFolder}.png`;
         await chrome.downloads.download({ url: `data:image/png;base64,${base64}`, filename, saveAs: false });
       } catch (err) {
+        console.error("모든카테고리 전체캡처: 캡처 실패", cat.label, err && err.message, err);
         failed++;
+        await setSiteCaptureStatus({ lastError: `${cat.label}: ${(err && err.message) || "알 수 없는 오류"}` });
       }
       catDone++;
       await setSiteCaptureStatus({ catDone, failed });

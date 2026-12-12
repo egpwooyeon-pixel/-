@@ -874,13 +874,17 @@ async function renderSiteCaptureStatus() {
     return;
   }
   if (status.running) {
-    el.innerHTML = `전체화면 캡처 중 — 카테고리 <b>${status.catDone}</b> / ${status.catTotal}${
+    el.textContent = `전체화면 캡처 중 — 카테고리 ${status.catDone} / ${status.catTotal}${
       status.failed ? ` (실패 ${status.failed}개)` : ""
-    }${status.currentCategory ? ` · 지금: ${status.currentCategory}` : ""}`;
+    }${status.currentCategory ? ` · 지금: ${status.currentCategory}` : ""}${
+      status.failed && status.lastError ? ` · 마지막 오류: ${status.lastError}` : ""
+    }`;
   } else if (status.error === "interrupted") {
     el.textContent = `크롬이 확장프로그램을 잠시 재시작해 중단됐습니다 (카테고리 ${status.catDone}/${status.catTotal}까지 캡처함). 필요하면 다시 시작해주세요.`;
   } else {
-    el.textContent = `전체화면 캡처 완료: ${status.catDone - status.failed}개 (실패 ${status.failed}개, 카테고리 ${status.catTotal}개)`;
+    el.textContent = `전체화면 캡처 완료: ${status.catDone - status.failed}개 (실패 ${status.failed}개, 카테고리 ${status.catTotal}개)${
+      status.failed && status.lastError ? ` · 마지막 오류: ${status.lastError}` : ""
+    }`;
   }
 }
 
