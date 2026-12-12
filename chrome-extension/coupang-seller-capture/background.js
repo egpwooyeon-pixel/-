@@ -1775,11 +1775,12 @@ async function scrollPlaceListFrame(tabId, frameId) {
 }
 
 // 모든 프레임을 뒤져, "상세정보처럼 보이는" 프레임 하나를 찾아 정보를 읽어온다.
-// map.naver.com/p/entry/place/<id> 를 새로 열면, 브라우저의 "로딩 완료"(waitForTabComplete)는
+// map.naver.com 상세정보 주소를 새로 열면, 브라우저의 "로딩 완료"(waitForTabComplete)는
 // 금방 와도 실제 업체 이름·링크 같은 내용은 그 뒤에 한 번 더(클라이언트 쪽 API 호출로) 채워진다.
 // 고정 시간만 기다리면 느린 경우엔 내용이 비어있는 채로 읽혀서(실제로 "상호명"이 전부
-// 페이지 기본 제목인 "네이버지도"로만 찍히는 문제가 있었다), 실제로 제목·링크가 나타날 때까지
-// 짧은 간격으로 반복 확인한다.
+// 페이지 기본 제목인 "네이버지도"로만 찍히는 문제가 있었다), 실제로 내용이 나타날 때까지
+// 짧은 간격으로 반복 확인한다. (h1/h2 제목 태그가 실제로 있는지 확인되지 않았어서, 그걸
+// 필수 조건으로 걸지 않고 — 링크/본문 신호, 또는 document.title 이 기본값에서 바뀌었는지로 판단한다.)
 async function waitForPlaceDetailReady(tabId, timeoutMs = 7000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
@@ -1788,13 +1789,12 @@ async function waitForPlaceDetailReady(tabId, timeoutMs = 7000) {
       results = await chrome.scripting.executeScript({
         target: { tabId, allFrames: true },
         func: () => {
-          const titleEl = document.querySelector("h1, h2");
-          const hasName = !!titleEl && titleEl.textContent.trim().length > 0;
           const bodyText = document.body ? document.body.innerText : "";
           const hasSignal =
             !!document.querySelector('a[href*="instagram.com"], a[href*="facebook.com"], a[href*="blog.naver.com"]') ||
             /예약|길찾기|영업시간/.test(bodyText);
-          return hasName && hasSignal;
+          const titleChanged = !!document.title && document.title.trim() !== "" && document.title.trim() !== "네이버지도";
+          return hasSignal || titleChanged;
         },
       });
     } catch (err) {
@@ -1886,7 +1886,13 @@ async function collectForKeyword(listTabId, detailTabRef, keyword) {
       if (naverPlaceSearchStop || doneIds.size >= NAVER_PLACE_SEARCH_MAX_PER_KEYWORD) break;
       doneIds.add(id);
 
-      const entryUrl = `https://map.naver.com/p/entry/place/${id}`;
+      // 사용자가 실제로 보내준 동작하는 주소 형식(최초 메시지의 URL, 2026-12 확인)을 그대로 따른다.
+      // "/p/entry/place/<id>" 단독 주소로는 상세 내용이 끝까지 렌더링되지 않는 문제가 있었는데,
+      // 검색 키워드 경로를 같이 포함하고 placePath=/home 으로 "홈" 탭을 지정해서 여는 이 형식은
+      // 실제로 인스타그램 링크까지 보여주는 걸로 확인된 주소다.
+      const entryUrl = `https://map.naver.com/p/search/${encodeURIComponent(keyword)}/place/${id}?placePath=${encodeURIComponent(
+        "/home"
+      )}`;
       if (!detailTabRef.id) {
         const t = await chrome.tabs.create({ url: entryUrl, active: false });
         detailTabRef.id = t.id;
