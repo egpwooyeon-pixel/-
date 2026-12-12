@@ -487,8 +487,11 @@ const PLACE_REVIEW_CSV_COLUMNS = [
 const NAVER_PLACE_SEARCH_CSV_COLUMNS = [
   { key: "keyword", header: "검색키워드" },
   { key: "name", header: "상호명" },
+  { key: "website", header: "홈페이지" },
+  { key: "blog", header: "블로그" },
   { key: "instagram", header: "인스타그램 링크" },
   { key: "instagramHandle", header: "인스타그램 아이디" },
+  { key: "facebook", header: "페이스북" },
   { key: "placeId", header: "플레이스ID" },
   { key: "url", header: "상세페이지 URL" },
 ];
@@ -512,8 +515,8 @@ async function handleNaverPlaceSearchStart() {
 
   const ok = window.confirm(
     `키워드 ${keywords.length}개를 하나씩 네이버 지도에서 검색해, 각 검색결과 목록을 끝까지 스크롤하며(키워드당 최대 300곳)\n` +
-      `상호명과 인스타그램 계정만 모읍니다. 백그라운드 전용 탭에서 처리되며, 지금 보고 있는 탭은 건드리지 않습니다.\n` +
-      `인스타그램은 네이버 플레이스에 적힌 링크/아이디만 가져오고, 인스타그램 자체에는 들어가지 않습니다.\n` +
+      `상호명·홈페이지·블로그·인스타그램·페이스북을 모읍니다. 작은 별도 창에서 처리되며, 지금 보고 있는 탭은 건드리지 않습니다(화면 구석에 작은 창이 잠깐씩 나타날 수 있어요 — 내용을 제대로 읽으려면 필요합니다).\n` +
+      `SNS 링크는 네이버 플레이스에 적힌 것만 가져오고, 그 사이트들에 직접 들어가지는 않습니다.\n` +
       `업체·키워드 수가 많으면 꽤 오래 걸릴 수 있고, 아직 실제 화면에서 충분히 검증되지 않은 베타 기능입니다.\n시작할까요?`
   );
   if (!ok) return;

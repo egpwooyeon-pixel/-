@@ -1829,14 +1829,25 @@ async function extractPlaceDetailAnyFrame(tabId) {
         const looksLikeDetail = !!hasSocial || /예약|길찾기|영업시간|리뷰\s*\d/.test(bodyText);
         if (!looksLikeDetail) return null;
 
-        // 실제 페이지에서 확인된 마크업(2026-12):
-        // <a href="https://www.instagram.com/<핸들>/" data-nlog-area="plc_btp.channel" ...>인스타그램</a>
+        // 실제 페이지에서 확인된 마크업(2026-12, "홈페이지/블로그/인스타그램/페이스북" 링크 묶음
+        // 전체를 사용자가 보내준 실제 outerHTML로 확인):
+        //   <a href="https://www.lawfirmbaruda.com" data-nlog-area="plc_btp.url" ...>https://...</a>
+        //   <a href="https://blog.naver.com/<핸들>" data-nlog-area="plc_btp.channel" ...>블로그</a>
+        //   <a href="https://www.instagram.com/<핸들>" data-nlog-area="plc_btp.channel" ...>인스타그램</a>
+        //   <a href="https://www.facebook.com/<핸들>" data-nlog-area="plc_btp.channel" ...>페이스북</a>
         // data-nlog-area 는 네이버가 분석용으로 붙이는 의미 있는 속성이라(빌드마다 바뀌는 해시형
         // 클래스명보다) 더 안정적일 걸로 보고 우선 사용하고, 혹시 값이 바뀌어도 href 패턴으로 다시 찾는다.
-        const instagramEl =
-          document.querySelector('a[data-nlog-area="plc_btp.channel"][href*="instagram.com"]') ||
-          document.querySelector('a[href*="instagram.com"]');
-        const instagram = instagramEl ? instagramEl.getAttribute("href") || "" : "";
+        const pickByHref = (hrefIncludes) => {
+          const el =
+            document.querySelector(`a[data-nlog-area="plc_btp.channel"][href*="${hrefIncludes}"]`) ||
+            document.querySelector(`a[href*="${hrefIncludes}"]`);
+          return el ? el.getAttribute("href") || "" : "";
+        };
+        const websiteEl = document.querySelector('a[data-nlog-area="plc_btp.url"]');
+        const website = websiteEl ? websiteEl.getAttribute("href") || "" : "";
+        const blog = pickByHref("blog.naver.com");
+        const instagram = pickByHref("instagram.com");
+        const facebook = pickByHref("facebook.com");
         const handleMatch = instagram.match(/instagram\.com\/([^/?#]+)/i);
         const instagramHandle = handleMatch ? handleMatch[1] : "";
 
@@ -1845,8 +1856,11 @@ async function extractPlaceDetailAnyFrame(tabId) {
 
         return {
           name,
+          website,
+          blog,
           instagram,
           instagramHandle,
+          facebook,
           url: location.href,
         };
       },
@@ -1861,9 +1875,32 @@ async function extractPlaceDetailAnyFrame(tabId) {
 }
 
 // 키워드 하나에 대해: listTabId 의 목록을 끝까지 스크롤하며 place_id 를 모으고,
-// 새로 찾은 업체마다 detailTabRef.id 탭을 그 업체의 상세정보 URL로 옮겨서 읽는다.
+// 새로 찾은 업체마다 detailWinRef 의 탭을 그 업체의 상세정보 URL로 옮겨서 읽는다.
 // (상세용 탭은 매번 새로 열지 않고 하나를 계속 재사용 — chrome.tabs.update 로 주소만 바꿈)
-async function collectForKeyword(listTabId, detailTabRef, keyword) {
+// 세 번의 독립적인 수정(대기시간 연장, 주소 형식 교체, 폴링 완화)이 전부 똑같이
+// "내용이 안 뜸"으로 실패한 걸 보고, 더 근본적인 원인으로 의심되는 걸 고친다:
+// chrome.tabs.create({active:false}) 로 연 "백그라운드 탭"은 브라우저가 리소스 절약을 위해
+// 렌더링을 미루거나, 네이버 지도처럼 지도(캔버스/WebGL)를 쓰는 무거운 앱 자체가
+// "화면에 보이지 않음(document.visibilityState==='hidden')"을 감지해 내용 채우기를
+// 미룰 수 있다. active:true 로 열면 사용자 작업을 계속 가로채게 되니, 대신 "그 탭만 보면
+// 화면에 보이는(visible) 상태지만, 사용자 창은 그대로 두는" 별도의 작고 포커스 안 주는
+// 창(window)에 열어서 — 페이지 입장에선 평소와 똑같이 보이게 한다.
+async function openUnfocusedWindow(url) {
+  const win = await chrome.windows.create({ url, focused: false, type: "popup", width: 420, height: 320, left: 0, top: 0 });
+  const tab = win && Array.isArray(win.tabs) ? win.tabs[0] : null;
+  return { windowId: win ? win.id : null, tabId: tab ? tab.id : null };
+}
+
+async function closeUnfocusedWindow(windowId) {
+  if (!windowId) return;
+  try {
+    await chrome.windows.remove(windowId);
+  } catch (err) {
+    // 이미 사용자가 닫았으면 무시
+  }
+}
+
+async function collectForKeyword(listTabId, detailWinRef, keyword) {
   const doneIds = new Set();
   let stableRounds = 0;
 
@@ -1893,17 +1930,18 @@ async function collectForKeyword(listTabId, detailTabRef, keyword) {
       const entryUrl = `https://map.naver.com/p/search/${encodeURIComponent(keyword)}/place/${id}?placePath=${encodeURIComponent(
         "/home"
       )}`;
-      if (!detailTabRef.id) {
-        const t = await chrome.tabs.create({ url: entryUrl, active: false });
-        detailTabRef.id = t.id;
+      if (!detailWinRef.tabId) {
+        const w = await openUnfocusedWindow(entryUrl);
+        detailWinRef.windowId = w.windowId;
+        detailWinRef.tabId = w.tabId;
       } else {
-        await chrome.tabs.update(detailTabRef.id, { url: entryUrl });
+        await chrome.tabs.update(detailWinRef.tabId, { url: entryUrl });
       }
-      await waitForTabComplete(detailTabRef.id);
-      await waitForPlaceDetailReady(detailTabRef.id);
+      await waitForTabComplete(detailWinRef.tabId);
+      await waitForPlaceDetailReady(detailWinRef.tabId);
       await new Promise((resolve) => setTimeout(resolve, 300)); // 내용이 막 나타난 직후의 짧은 추가 렌더링 대비
 
-      const info = await extractPlaceDetailAnyFrame(detailTabRef.id);
+      const info = await extractPlaceDetailAnyFrame(detailWinRef.tabId);
       if (info) await appendNaverPlaceSearchResults([{ placeId: id, keyword, ...info }]);
 
       const st = await getNaverPlaceSearchStatus();
@@ -1936,8 +1974,8 @@ async function startNaverPlaceSearchCollection(keywords) {
     error: "",
   });
 
-  let listTab = null;
-  const detailTabRef = { id: null };
+  const listWinRef = { windowId: null, tabId: null };
+  const detailWinRef = { windowId: null, tabId: null };
 
   try {
     for (const keyword of kws) {
@@ -1945,34 +1983,24 @@ async function startNaverPlaceSearchCollection(keywords) {
       await setNaverPlaceSearchStatus({ currentKeyword: keyword });
 
       const searchUrl = `https://map.naver.com/p/search/${encodeURIComponent(keyword)}`;
-      if (!listTab) {
-        listTab = await chrome.tabs.create({ url: searchUrl, active: false });
+      if (!listWinRef.tabId) {
+        const w = await openUnfocusedWindow(searchUrl);
+        listWinRef.windowId = w.windowId;
+        listWinRef.tabId = w.tabId;
       } else {
-        await chrome.tabs.update(listTab.id, { url: searchUrl });
+        await chrome.tabs.update(listWinRef.tabId, { url: searchUrl });
       }
-      await waitForTabComplete(listTab.id);
+      await waitForTabComplete(listWinRef.tabId);
       await new Promise((resolve) => setTimeout(resolve, 1200));
 
-      await collectForKeyword(listTab.id, detailTabRef, keyword);
+      await collectForKeyword(listWinRef.tabId, detailWinRef, keyword);
 
       const st = await getNaverPlaceSearchStatus();
       await setNaverPlaceSearchStatus({ keywordDone: (st.keywordDone || 0) + 1 });
     }
   } finally {
-    if (listTab && listTab.id) {
-      try {
-        await chrome.tabs.remove(listTab.id);
-      } catch (err) {
-        // 이미 사용자가 닫았으면 무시
-      }
-    }
-    if (detailTabRef.id) {
-      try {
-        await chrome.tabs.remove(detailTabRef.id);
-      } catch (err) {
-        // 이미 사용자가 닫았으면 무시
-      }
-    }
+    await closeUnfocusedWindow(listWinRef.windowId);
+    await closeUnfocusedWindow(detailWinRef.windowId);
   }
 
   naverPlaceSearchRunning = false;
