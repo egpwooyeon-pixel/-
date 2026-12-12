@@ -1429,6 +1429,30 @@ async function disableAnimationsForCapture(tabId) {
   }
 }
 
+// 팝업 배너·안내 위젯(화면에 고정되어 떠 있는 것)이나 sticky 헤더는 스크롤해도 화면에 그대로
+// 남아있어서, 스크롤+이어붙이기 방식에서는 구간마다 똑같이 다시 찍혀서 캡처 중간중간에 반복
+// 등장하거나, 심지어 그 뒤의 실제 본문을 통째로 가린 채 매 구간 똑같은 모습만 찍히는 경우도
+// 있었다(실제 스크린샷으로 확인됨 — "홈페이지 진단" 안내 팝업이 화면 전체를 가린 채 계속
+// 반복 캡처됨). 깔끔한 한 장짜리 캡처를 위해, 캡처 시작 전에 position:fixed/sticky 요소를
+// 전부 숨겨서 처음부터 끝까지 나오지 않게 한다.
+async function removeOverlaysForCapture(tabId) {
+  try {
+    await debuggerEvaluate(
+      tabId,
+      `(function(){
+        document.querySelectorAll('*').forEach(function(el){
+          var cs = getComputedStyle(el);
+          if (cs.position === 'fixed' || cs.position === 'sticky') {
+            el.style.setProperty('display', 'none', 'important');
+          }
+        });
+      })()`
+    );
+  } catch (err) {
+    // 실패해도 캡처 자체는 계속 시도
+  }
+}
+
 async function triggerLazyLoad(tabId) {
   // 스크롤해야만 나오는 화면(지연 로딩, 스크롤 reveal 애니메이션, 무한스크롤 추가 로딩) 대비:
   // 끝까지 천천히 내리면서 구간마다 충분히 기다리고, 그 사이 페이지 길이가 더 늘어났으면
@@ -1576,6 +1600,7 @@ async function startSiteCapture(siteLabel, categories) {
       await chrome.debugger.attach({ tabId: captureWinRef.tabId }, "1.3");
       try {
         await disableAnimationsForCapture(captureWinRef.tabId);
+        await removeOverlaysForCapture(captureWinRef.tabId);
         await triggerLazyLoad(captureWinRef.tabId);
 
         try {
