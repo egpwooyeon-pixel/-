@@ -1391,36 +1391,39 @@ function waitForTabComplete(tabId, timeoutMs = 20000) {
 // 있어서(퍼핏티어 등 다른 전체 페이지 캡처 도구에서도 같은 증상이 보고됨), 모든 요소에
 // `content-visibility: visible` 을 강제로 덮어써 건너뛰지 못하게 한다. 더불어 <img loading="lazy">
 // 처럼 "화면 근처에서만" 불러오는 네이티브 지연 로딩도 강제로 즉시 로드되게 바꾼다.
+// 실제 오류로 확인됨(2026-12): "Cannot access contents of url ... Extension manifest must
+// request permission to access this host." — chrome.scripting.* 와 chrome.tabs.captureVisibleTab
+// 은 host_permissions 에 없는 임의 사이트에서는 "사용자가 방금 툴바를 눌러 활성화한 탭"에만 쓸 수
+// 있다. "모든카테고리 전체캡처"의 캡처용 탭은 확장프로그램이 스스로 여는 탭이라 이 조건을 못
+// 만족해서, 스크롤·CSS 주입 등 chrome.scripting 을 쓰던 모든 단계가 조용히 거부되고 있었다.
+// 그래서 이 탭에 대한 조작은 전부 chrome.debugger(CDP)의 Runtime.evaluate 로 바꾼다 — debugger
+// 권한은 host_permissions 와 무관하게 어느 탭에나 쓸 수 있다(이미 Page.setWebLifecycleState 에서
+// 문제없이 쓰고 있던 것과 같은 권한).
+async function debuggerEvaluate(tabId, expression) {
+  const res = await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+    expression,
+    awaitPromise: true,
+    returnByValue: true,
+  });
+  if (res.exceptionDetails) {
+    const ex = res.exceptionDetails;
+    throw new Error((ex.exception && ex.exception.description) || ex.text || "evaluate_error");
+  }
+  return res.result ? res.result.value : undefined;
+}
+
 async function disableAnimationsForCapture(tabId) {
   try {
-    await chrome.scripting.insertCSS({
-      target: { tabId },
-      css: `*, *::before, *::after {
-        animation-duration: 0.001s !important;
-        animation-delay: 0s !important;
-        transition-duration: 0.001s !important;
-        transition-delay: 0s !important;
-        scroll-behavior: auto !important;
-        content-visibility: visible !important;
-        contain-intrinsic-size: auto !important;
-        contain: none !important;
-      }`,
-    });
-  } catch (err) {
-    // 실패해도 캡처 자체는 계속 시도
-  }
-  try {
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      func: () => {
-        document.querySelectorAll('img[loading="lazy"]').forEach((img) => {
-          img.loading = "eager";
-        });
-        document.querySelectorAll('iframe[loading="lazy"]').forEach((f) => {
-          f.loading = "eager";
-        });
-      },
-    });
+    await debuggerEvaluate(
+      tabId,
+      `(function(){
+        var s = document.createElement('style');
+        s.textContent = '*, *::before, *::after { animation-duration: 0.001s !important; animation-delay: 0s !important; transition-duration: 0.001s !important; transition-delay: 0s !important; scroll-behavior: auto !important; content-visibility: visible !important; contain-intrinsic-size: auto !important; contain: none !important; }';
+        document.documentElement.appendChild(s);
+        document.querySelectorAll('img[loading="lazy"]').forEach(function(img){ img.loading = 'eager'; });
+        document.querySelectorAll('iframe[loading="lazy"]').forEach(function(f){ f.loading = 'eager'; });
+      })()`
+    );
   } catch (err) {
     // 실패해도 캡처 자체는 계속 시도
   }
@@ -1432,9 +1435,9 @@ async function triggerLazyLoad(tabId) {
   // (무한스크롤처럼 계속 추가되는 경우) 늘어난 만큼 다시 내리는 걸 최대 3번까지 반복한다.
   // 그래도 못 잡는 극단적인 무한스크롤 페이지는 한계가 있을 수 있다.
   try {
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      func: async () => {
+    await debuggerEvaluate(
+      tabId,
+      `(async function(){
         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         let lastHeight = 0;
         for (let pass = 0; pass < 3; pass++) {
@@ -1442,99 +1445,87 @@ async function triggerLazyLoad(tabId) {
           const step = Math.max(300, Math.floor(window.innerHeight * 0.7) || 300);
           for (let y = 0; y < height; y += step) {
             window.scrollTo(0, y);
-            await sleep(500); // 구간마다 이미지/애니메이션이 실제로 뜰 시간을 줌
+            await sleep(500);
           }
           window.scrollTo(0, document.body.scrollHeight);
-          await sleep(1200); // 맨 아래에서 한 번 더 대기 — "스크롤해야만 나오는" 마지막 구간 대비
+          await sleep(1200);
           const newHeight = document.body ? document.body.scrollHeight : 0;
-          if (newHeight <= lastHeight) break; // 더 이상 안 늘어나면 끝
+          if (newHeight <= lastHeight) break;
           lastHeight = newHeight;
         }
         window.scrollTo(0, 0);
         await sleep(400);
-      },
-    });
+      })()`
+    );
   } catch (err) {
     // 스크롤 실패해도 캡처 자체는 계속 시도
   }
 }
 
 // "위·아래는 나오는데 중간은 통째로 빈" 증상이 content-visibility 등을 고쳐도 한 치의 변화 없이
-// 똑같이 반복돼서, 원인을 페이지 쪽(content-visibility, 지연 로딩, 애니메이션)이 아니라 캡처
-// 방식 자체(CDP의 captureBeyondViewport — 화면보다 훨씬 큰 영역을 가상으로 늘려서 한 번에
-// 캡처하는 기능)로 다시 의심하게 됐다. 이 기능은 아주 긴 페이지에서 중간 영역이 비거나 깨지는
-// 알려진 한계가 있다(다른 전체 페이지 캡처 도구들에서도 보고됨). 그래서 아예 다른 방식으로
-// 바꾼다: 사람이 직접 스크롤하면서 한 화면씩 캡처하는 것과 똑같이, 실제로 스크롤 위치를 옮겨가며
-// "지금 화면에 보이는 부분만" 한 장씩 찍고, 마지막에 캔버스에 이어 붙여 한 장으로 합친다. 화면에
-// 실제로 그려진 것만 찍으므로, "렌더링이 됐는지 안 됐는지"를 더 이상 추측할 필요가 없다.
-// (처음엔 chrome.tabs.captureVisibleTab 으로 찍으려 했는데, 이 API는 host_permissions 에 없는
-// 임의 사이트에서는 "사용자가 방금 툴바를 눌러 활성화한 탭"에만 쓸 수 있어 — 확장프로그램이
-// 스스로 연 이 캡처용 탭에는 못 쓴다. 대신 이미 debugger 권한이 있으니 CDP 의
-// Page.captureScreenshot 을 clip 없이(=지금 화면에 보이는 부분만) 매 스크롤 위치마다 호출한다.)
+// 똑같이 반복돼서, 원인을 페이지 쪽이 아니라 캡처 방식 자체(CDP의 captureBeyondViewport — 화면보다
+// 훨씬 큰 영역을 가상으로 늘려서 한 번에 캡처하는 기능)로 의심하게 됐다. 이 기능은 아주 긴
+// 페이지에서 중간 영역이 비거나 깨지는 알려진 한계가 있다(다른 전체 페이지 캡처 도구들에서도
+// 보고됨). 그래서 사람이 직접 스크롤하면서 한 화면씩 캡처하는 것과 똑같이, 실제로 스크롤 위치를
+// 옮겨가며 "지금 화면에 보이는 부분만"(clip 없는 Page.captureScreenshot) 한 장씩 찍고, 이어
+// 붙인다 — 다만 이어 붙이는 작업(캔버스)은 이 탭에서 chrome.scripting 으로 할 수 없으니(위 설명),
+// base64 캡처 조각들을 백그라운드로 가져와 서비스 워커 자체의 OffscreenCanvas 로 합친다(페이지에
+// 전혀 접근할 필요가 없는 방식이라 권한 문제와 무관하다).
 async function captureFullPage(tabId) {
-  const [metricsResult] = await chrome.scripting.executeScript({
-    target: { tabId },
-    func: () => ({
+  const metrics = await debuggerEvaluate(
+    tabId,
+    `({
       total: Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement.scrollHeight),
       viewport: window.innerHeight,
       width: window.innerWidth,
-    }),
-  });
-  const { total, viewport, width } = metricsResult.result;
+    })`
+  );
+  const { total, viewport } = metrics || {};
   if (!total || !viewport) throw new Error("no_metrics");
 
-  await chrome.debugger.attach({ tabId }, "1.3");
   const segments = [];
-  try {
-    let y = 0;
-    let guard = 0;
-    while (y < total && guard < 60) {
-      guard++;
-      const [scrollResult] = await chrome.scripting.executeScript({
-        target: { tabId },
-        func: (yy) => {
-          window.scrollTo(0, yy);
-          return window.scrollY;
-        },
-        args: [y],
-      });
-      const actualY = scrollResult.result;
-      await new Promise((resolve) => setTimeout(resolve, 350)); // 스크롤 직후 페인트 안정화 대기
-      const shot = await chrome.debugger.sendCommand({ tabId }, "Page.captureScreenshot", { format: "png" });
-      segments.push({ y: actualY, dataUrl: `data:image/png;base64,${shot.data}` });
-      if (actualY + viewport >= total) break; // 이미 맨 아래까지 찍었으면 끝
-      y += viewport;
-    }
-  } finally {
-    try {
-      await chrome.debugger.detach({ tabId });
-    } catch (err) {
-      // 이미 떨어져 있으면 무시
-    }
+  let y = 0;
+  let guard = 0;
+  while (y < total && guard < 60) {
+    guard++;
+    const actualY = await debuggerEvaluate(tabId, `(function(){ window.scrollTo(0, ${y}); return window.scrollY; })()`);
+    await new Promise((resolve) => setTimeout(resolve, 350)); // 스크롤 직후 페인트 안정화 대기
+    const shot = await chrome.debugger.sendCommand({ tabId }, "Page.captureScreenshot", { format: "png" });
+    segments.push({ y: actualY, dataUrl: `data:image/png;base64,${shot.data}` });
+    if (actualY + viewport >= total) break; // 이미 맨 아래까지 찍었으면 끝
+    y += viewport;
   }
 
-  const [stitched] = await chrome.scripting.executeScript({
-    target: { tabId },
-    func: async (segs, totalWidth, totalHeight) => {
-      const dpr = window.devicePixelRatio || 1;
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.round(totalWidth * dpr);
-      canvas.height = Math.round(totalHeight * dpr);
-      const ctx = canvas.getContext("2d");
-      for (const seg of segs) {
-        const img = await new Promise((resolve, reject) => {
-          const im = new Image();
-          im.onload = () => resolve(im);
-          im.onerror = reject;
-          im.src = seg.dataUrl;
-        });
-        ctx.drawImage(img, 0, Math.round(seg.y * dpr));
-      }
-      return canvas.toDataURL("image/png").split(",")[1]; // base64 부분만
-    },
-    args: [segments, width, total],
-  });
-  return stitched.result; // base64 PNG
+  return stitchSegments(segments, viewport, total);
+}
+
+// base64 PNG 조각들을 서비스 워커 자체의 OffscreenCanvas 로 이어 붙인다 — 어느 탭에도 접근하지
+// 않으므로 host_permissions/activeTab 제약과 무관하다.
+async function stitchSegments(segments, viewportCssHeight, totalCssHeight) {
+  if (!segments.length) throw new Error("no_segments");
+  const bitmaps = [];
+  for (const seg of segments) {
+    const res = await fetch(seg.dataUrl);
+    const blob = await res.blob();
+    bitmaps.push({ bitmap: await createImageBitmap(blob), y: seg.y });
+  }
+  const scale = bitmaps[0].bitmap.height / viewportCssHeight;
+  const canvasWidth = bitmaps[0].bitmap.width;
+  const canvasHeight = Math.max(1, Math.round(totalCssHeight * scale));
+  const canvas = new OffscreenCanvas(canvasWidth, canvasHeight);
+  const ctx = canvas.getContext("2d");
+  for (const { bitmap, y } of bitmaps) {
+    ctx.drawImage(bitmap, 0, Math.round(y * scale));
+  }
+  const blob = await canvas.convertToBlob({ type: "image/png" });
+  const buf = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
 }
 
 async function startSiteCapture(siteLabel, categories) {
@@ -1579,18 +1570,30 @@ async function startSiteCapture(siteLabel, categories) {
       await waitForTabComplete(captureWinRef.tabId);
       await forceTabActive(captureWinRef.tabId);
       await new Promise((resolve) => setTimeout(resolve, 1000)); // 페이지 안정화 대기
-      await disableAnimationsForCapture(captureWinRef.tabId);
-      await triggerLazyLoad(captureWinRef.tabId);
 
+      // disableAnimationsForCapture/triggerLazyLoad/captureFullPage 는 전부 이미 붙어있는
+      // chrome.debugger 세션을 그대로 쓰는 전제라, 여기서 한 번 붙여서 셋 다 같이 쓰고 끝에 뗀다.
+      await chrome.debugger.attach({ tabId: captureWinRef.tabId }, "1.3");
       try {
-        const base64 = await captureFullPage(captureWinRef.tabId);
-        const catFolder = sanitizeForFilename(cat.label) || `카테고리${catDone + 1}`;
-        const filename = `모든카테고리 전체캡처/${siteFolder}/${catFolder}.png`;
-        await chrome.downloads.download({ url: `data:image/png;base64,${base64}`, filename, saveAs: false });
-      } catch (err) {
-        console.error("모든카테고리 전체캡처: 캡처 실패", cat.label, err && err.message, err);
-        failed++;
-        await setSiteCaptureStatus({ lastError: `${cat.label}: ${(err && err.message) || "알 수 없는 오류"}` });
+        await disableAnimationsForCapture(captureWinRef.tabId);
+        await triggerLazyLoad(captureWinRef.tabId);
+
+        try {
+          const base64 = await captureFullPage(captureWinRef.tabId);
+          const catFolder = sanitizeForFilename(cat.label) || `카테고리${catDone + 1}`;
+          const filename = `모든카테고리 전체캡처/${siteFolder}/${catFolder}.png`;
+          await chrome.downloads.download({ url: `data:image/png;base64,${base64}`, filename, saveAs: false });
+        } catch (err) {
+          console.error("모든카테고리 전체캡처: 캡처 실패", cat.label, err && err.message, err);
+          failed++;
+          await setSiteCaptureStatus({ lastError: `${cat.label}: ${(err && err.message) || "알 수 없는 오류"}` });
+        }
+      } finally {
+        try {
+          await chrome.debugger.detach({ tabId: captureWinRef.tabId });
+        } catch (err) {
+          // 이미 떨어져 있으면 무시
+        }
       }
       catDone++;
       await setSiteCaptureStatus({ catDone, failed });
