@@ -486,16 +486,10 @@ const PLACE_REVIEW_CSV_COLUMNS = [
 // --- 네이버 지도 검색결과 목록 수집 (베타) ---------------------------
 const NAVER_PLACE_SEARCH_CSV_COLUMNS = [
   { key: "name", header: "상호명" },
-  { key: "rating", header: "평점" },
-  { key: "reviewCount", header: "리뷰수" },
-  { key: "phone", header: "전화번호" },
-  { key: "website", header: "홈페이지" },
-  { key: "instagram", header: "인스타그램" },
-  { key: "blog", header: "블로그" },
-  { key: "facebook", header: "페이스북" },
+  { key: "instagram", header: "인스타그램 링크" },
+  { key: "instagramHandle", header: "인스타그램 아이디" },
   { key: "placeId", header: "플레이스ID" },
   { key: "url", header: "상세페이지 URL" },
-  { key: "rawText", header: "상세페이지 원문(참고용)" },
 ];
 
 function buildNaverPlaceSearchCsv(rows) {
@@ -516,8 +510,8 @@ async function handleNaverPlaceSearchStart() {
   }
 
   const ok = window.confirm(
-    `현재 탭의 검색결과 목록을 끝까지 스크롤하며 하나씩 열어서(최대 300곳) 정보를 모읍니다.\n` +
-      `인스타그램은 네이버 플레이스에 적힌 주소만 가져오고, 인스타그램 자체에는 들어가지 않습니다.\n` +
+    `현재 탭의 검색결과 목록을 끝까지 스크롤하며 하나씩 열어서(최대 300곳) 상호명과 인스타그램 계정만 모읍니다.\n` +
+      `인스타그램은 네이버 플레이스에 적힌 링크/아이디만 가져오고, 인스타그램 자체에는 들어가지 않습니다.\n` +
       `업체 수가 많으면 꽤 오래 걸릴 수 있고, 아직 실제 화면에서 충분히 검증되지 않은 베타 기능입니다.\n시작할까요?`
   );
   if (!ok) return;

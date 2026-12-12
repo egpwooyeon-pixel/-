@@ -1786,49 +1786,24 @@ async function extractPlaceDetailAnyFrame(tabId) {
         const looksLikeDetail = !!hasSocial || /예약|길찾기|영업시간|리뷰\s*\d/.test(bodyText);
         if (!looksLikeDetail) return null;
 
-        const pick = (sel) => {
-          const e = document.querySelector(sel);
-          return e ? e.getAttribute("href") || "" : "";
-        };
-        const instagram = pick('a[href*="instagram.com"]');
-        const blog = pick('a[href*="blog.naver.com"]');
-        const facebook = pick('a[href*="facebook.com"]');
-        const phoneEl = document.querySelector('a[href^="tel:"]');
-        const phone = phoneEl ? (phoneEl.getAttribute("href") || "").replace(/^tel:/, "") : "";
-
-        const SOCIAL_HOSTS = [
-          "instagram.com",
-          "facebook.com",
-          "blog.naver.com",
-          "map.naver.com",
-          "booking.naver.com",
-          "smartstore.naver.com",
-          "search.naver.com",
-          "pstatic.net",
-        ];
-        let website = "";
-        document.querySelectorAll('a[href^="http"]').forEach((a) => {
-          if (website) return;
-          const href = a.getAttribute("href") || "";
-          if (SOCIAL_HOSTS.some((h) => href.includes(h))) return;
-          website = href;
-        });
+        // 실제 페이지에서 확인된 마크업(2026-12):
+        // <a href="https://www.instagram.com/<핸들>/" data-nlog-area="plc_btp.channel" ...>인스타그램</a>
+        // data-nlog-area 는 네이버가 분석용으로 붙이는 의미 있는 속성이라(빌드마다 바뀌는 해시형
+        // 클래스명보다) 더 안정적일 걸로 보고 우선 사용하고, 혹시 값이 바뀌어도 href 패턴으로 다시 찾는다.
+        const instagramEl =
+          document.querySelector('a[data-nlog-area="plc_btp.channel"][href*="instagram.com"]') ||
+          document.querySelector('a[href*="instagram.com"]');
+        const instagram = instagramEl ? instagramEl.getAttribute("href") || "" : "";
+        const handleMatch = instagram.match(/instagram\.com\/([^/?#]+)/i);
+        const instagramHandle = handleMatch ? handleMatch[1] : "";
 
         const titleEl = document.querySelector("h1, h2");
         const name = (titleEl && titleEl.textContent.trim()) || (document.title || "").split(":")[0].trim();
-        const ratingMatch = bodyText.match(/(\d\.\d{1,2})\s*(?:점)?/);
-        const reviewMatch = bodyText.match(/리뷰\s*([\d,]+)/);
 
         return {
           name,
-          rating: ratingMatch ? ratingMatch[1] : "",
-          reviewCount: reviewMatch ? reviewMatch[1].replace(/,/g, "") : "",
-          phone,
-          website,
           instagram,
-          blog,
-          facebook,
-          rawText: bodyText.replace(/\n{2,}/g, "\n").slice(0, 2000),
+          instagramHandle,
           url: location.href,
         };
       },
